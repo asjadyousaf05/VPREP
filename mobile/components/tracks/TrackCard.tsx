@@ -5,6 +5,7 @@ import AnimatedView from "../ui/AnimatedView";
 import Badge, { type BadgeVariant } from "../ui/Badge";
 import Button from "../ui/Button";
 import type { Enrollment, SkillLevel, Track } from "../../types";
+import type { AssessmentScoringStatus } from "../../services/assessment.service";
 import { colors } from "../../constants/theme";
 import { tapHaptic } from "../../lib/haptics";
 
@@ -25,12 +26,14 @@ const SKILL_LABEL: Record<SkillLevel, string> = {
 interface TrackCardProps {
   track: Track;
   enrollment: Enrollment | null;
+  assessmentStatus?: AssessmentScoringStatus | null;
   onPress: () => void;
   enrolling: boolean;
 }
 
-export default function TrackCard({ track, enrollment, onPress, enrolling }: TrackCardProps) {
+export default function TrackCard({ track, enrollment, assessmentStatus, onPress, enrolling }: TrackCardProps) {
   const isEnrolled = enrollment !== null;
+  const isScoringAssessment = assessmentStatus === "pending" || assessmentStatus === "processing";
   const progressPercent = isEnrolled
     ? Math.max(0, Math.min(100, Math.round((enrollment.currentDay / track.totalDays) * 100)))
     : 0;
@@ -97,7 +100,9 @@ export default function TrackCard({ track, enrollment, onPress, enrolling }: Tra
       ) : null}
 
       <View className="flex-row items-center justify-between mt-4">
-        {isEnrolled ? (
+        {isScoringAssessment ? (
+          <Badge label="Scoring" variant="intermediate" />
+        ) : isEnrolled ? (
           <Badge
             label={SKILL_LABEL[enrollment.skillLevel]}
             variant={SKILL_BADGE_VARIANT[enrollment.skillLevel]}
@@ -114,9 +119,9 @@ export default function TrackCard({ track, enrollment, onPress, enrolling }: Tra
           </View>
         ) : (
           <Button
-            label={isEnrolled ? "Continue" : "Start"}
+            label={isScoringAssessment ? "View Status" : isEnrolled ? "Continue" : "Start"}
             size="sm"
-            variant={isEnrolled ? "secondary" : "primary"}
+            variant={isScoringAssessment || isEnrolled ? "secondary" : "primary"}
             onPress={onPress}
           />
         )}

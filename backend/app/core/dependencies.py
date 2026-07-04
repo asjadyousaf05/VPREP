@@ -5,9 +5,29 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.core.database import get_db
-from app.core.security import decode_demo_token, verify_firebase_token
+from app.core.security import decode_demo_token, decode_local_auth_token, verify_firebase_token
 
 bearer_scheme = HTTPBearer()
+
+
+async def _get_user_by_id(user_id: str, db: AsyncIOMotorDatabase) -> dict:
+    try:
+        obj_id = ObjectId(user_id)
+    except (InvalidId, TypeError):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication token subject.",
+        )
+
+    user = await db["users"].find_one({"_id": obj_id})
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Authenticated user not found.",
+        )
+
+    user["id"] = str(user.pop("_id"))
+    return user
 
 
 async def get_current_user(
@@ -26,25 +46,14 @@ async def get_current_user(
     """
     raw_token = credentials.credentials
 
-    # --- demo token path ---------------------------------------------------
+    # --- local JWT paths: demo and email/password -------------------------
     demo_payload = decode_demo_token(raw_token)
     if demo_payload is not None:
-        user_id = demo_payload.get("sub", "")
-        try:
-            obj_id = ObjectId(user_id)
-        except (InvalidId, TypeError):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid demo token subject.",
-            )
-        user = await db["users"].find_one({"_id": obj_id})
-        if user is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Demo user not found. Re-run seed_demo_data.py.",
-            )
-        user["id"] = str(user.pop("_id"))
-        return user
+        return await _get_user_by_id(demo_payload.get("sub", ""), db)
+
+    local_payload = decode_local_auth_token(raw_token)
+    if local_payload is not None:
+        return await _get_user_by_id(local_payload.get("sub", ""), db)
 
     # --- Firebase token path (unchanged) -----------------------------------
     decoded_token = verify_firebase_token(raw_token)

@@ -19,7 +19,6 @@
 
 import { useState } from "react";
 import {
-  Alert,
   Modal,
   Platform,
   Pressable,
@@ -93,15 +92,6 @@ function formatScore(score: number): string {
   return `${Math.round(score)}%`;
 }
 
-function formatTime(seconds: number): string {
-  if (seconds < 60) return `${seconds}s`;
-  const mins = Math.floor(seconds / 60);
-  if (mins < 60) return `${mins}m`;
-  const hours = Math.floor(mins / 60);
-  const rem = mins % 60;
-  return rem > 0 ? `${hours}h ${rem}m` : `${hours}h`;
-}
-
 function daysSince(isoDate: string | undefined): number {
   if (!isoDate) return 0;
   const ms = Date.now() - new Date(isoDate).getTime();
@@ -157,8 +147,9 @@ function ActionRow({
   return (
     <TouchableOpacity
       onPress={onPress}
+      disabled={loading}
       activeOpacity={0.7}
-      style={[s.actionRow, !isLast && s.actionRowBorder]}
+      style={[s.actionRow, !isLast && s.actionRowBorder, loading && s.actionRowDisabled]}
     >
       <View style={[s.actionIcon, { backgroundColor: `${rowColor}1A` }]}>
         <Ionicons name={icon as any} size={18} color={rowColor} />
@@ -263,6 +254,7 @@ export default function TrackManagementSheet({
   onViewAssessment,
 }: TrackManagementSheetProps) {
   const [showSkillPicker, setShowSkillPicker] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<"reset" | "unenroll" | null>(null);
   const [savingSkill, setSavingSkill] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [unenrolling, setUnenrolling] = useState(false);
@@ -303,76 +295,56 @@ export default function TrackManagementSheet({
   };
 
   // ---- reset progress ----
-  const handleResetProgress = () => {
-    tapHaptic();
-    Alert.alert(
-      "Reset Progress?",
-      `This will restart Day 1 and clear your score history for ${trackName}.\n\nYour completed sessions will remain visible in the Progress tab.`,
-      [
-        { text: "Cancel", style: "cancel" },
-        {
-          text: "Reset",
-          style: "destructive",
-          onPress: async () => {
-            setResetting(true);
-            try {
-              const updated = await enrollmentService.resetProgress(trackId);
-              onEnrollmentUpdated(updated);
-              successHaptic();
-              Toast.show({
-                type: "success",
-                text1: "Progress reset",
-                text2: `${trackName} restarted from Day 1.`,
-              });
-            } catch (err) {
-              console.error("[TrackManagementSheet] resetProgress failed:", err);
-              errorHaptic();
-              Toast.show({
-                type: "error",
-                text1: "Reset failed",
-                text2: "Please try again.",
-              });
-            } finally {
-              setResetting(false);
-            }
-          },
-        },
-      ]
-    );
+  const performResetProgress = async () => {
+    setResetting(true);
+    try {
+      const updated = await enrollmentService.resetProgress(trackId);
+      onEnrollmentUpdated(updated);
+      setConfirmAction(null);
+      successHaptic();
+      Toast.show({
+        type: "success",
+        text1: "Progress reset",
+        text2: `${trackName} restarted from Day 1.`,
+      });
+    } catch (err) {
+      console.error("[TrackManagementSheet] resetProgress failed:", err);
+      errorHaptic();
+      Toast.show({
+        type: "error",
+        text1: "Reset failed",
+        text2: "Please try again.",
+      });
+    } finally {
+      setResetting(false);
+    }
   };
 
   // ---- unenroll ----
-  const handleUnenroll = () => {
-    tapHaptic();
-    Alert.alert(
-      "Unenroll from Track?",
-      `You'll be removed from ${trackName}. Your progress and plan will be deleted, but your session history is preserved.`,
-      [
-        { text: "Cancel", style: "cancel" },
-        {
-          text: "Unenroll",
-          style: "destructive",
-          onPress: async () => {
-            setUnenrolling(true);
-            try {
-              await enrollmentService.unenroll(trackId);
-              onClose();
-              onUnenrolled();
-            } catch (err) {
-              console.error("[TrackManagementSheet] unenroll failed:", err);
-              errorHaptic();
-              Toast.show({
-                type: "error",
-                text1: "Couldn't unenroll",
-                text2: "Please try again.",
-              });
-            } finally {
-              setUnenrolling(false);
-            }
-          },
-        },
-      ]
-    );
+  const performUnenroll = async () => {
+    setUnenrolling(true);
+    try {
+      await enrollmentService.unenroll(trackId);
+      setConfirmAction(null);
+      successHaptic();
+      Toast.show({
+        type: "success",
+        text1: "Unenrolled",
+        text2: `${trackName} has been removed from your active tracks.`,
+      });
+      onClose();
+      onUnenrolled();
+    } catch (err) {
+      console.error("[TrackManagementSheet] unenroll failed:", err);
+      errorHaptic();
+      Toast.show({
+        type: "error",
+        text1: "Couldn't unenroll",
+        text2: "Please try again.",
+      });
+    } finally {
+      setUnenrolling(false);
+    }
   };
 
   return (
@@ -441,6 +413,64 @@ export default function TrackManagementSheet({
             />
           ) : null}
 
+          {confirmAction ? (
+            <View style={s.confirmBox}>
+              <View style={s.confirmIcon}>
+                <Ionicons
+                  name={confirmAction === "reset" ? "refresh-outline" : "exit-outline"}
+                  size={20}
+                  color={confirmAction === "reset" ? "#FBBF24" : "#F87171"}
+                />
+              </View>
+              <View style={s.confirmTextWrap}>
+                <Text style={s.confirmTitle}>
+                  {confirmAction === "reset" ? "Reset progress?" : "Unenroll from track?"}
+                </Text>
+                <Text style={s.confirmBody}>
+                  {confirmAction === "reset"
+                    ? `This restarts ${trackName} from Day 1. Your completed sessions remain visible in Results.`
+                    : `This removes ${trackName} from your active tracks. Session history remains visible in Results.`}
+                </Text>
+              </View>
+              <View style={s.confirmButtons}>
+                <TouchableOpacity
+                  onPress={() => {
+                    tapHaptic();
+                    setConfirmAction(null);
+                  }}
+                  disabled={resetting || unenrolling}
+                  style={[s.confirmButton, s.confirmCancel, s.confirmButtonLeft]}
+                  activeOpacity={0.8}
+                >
+                  <Text style={s.confirmCancelText}>Cancel</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  onPress={() => {
+                    tapHaptic();
+                    if (confirmAction === "reset") {
+                      performResetProgress();
+                    } else {
+                      performUnenroll();
+                    }
+                  }}
+                  disabled={resetting || unenrolling}
+                  style={[
+                    s.confirmButton,
+                    {
+                      backgroundColor: confirmAction === "reset" ? "#FBBF24" : "#F87171",
+                      opacity: resetting || unenrolling ? 0.65 : 1,
+                    },
+                  ]}
+                  activeOpacity={0.8}
+                >
+                  <Text style={s.confirmActionText}>
+                    {resetting || unenrolling ? "Working..." : confirmAction === "reset" ? "Reset" : "Unenroll"}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          ) : null}
+
           {/* ── Track Settings ── */}
           <SectionHeader title="TRACK SETTINGS" />
           <View style={s.card}>
@@ -489,7 +519,11 @@ export default function TrackManagementSheet({
               iconColor="#FBBF24"
               label="Reset Progress"
               sublabel="Restart from Day 1 · history kept"
-              onPress={handleResetProgress}
+              onPress={() => {
+                tapHaptic();
+                setShowSkillPicker(false);
+                setConfirmAction("reset");
+              }}
               loading={resetting}
               isLast
             />
@@ -502,7 +536,11 @@ export default function TrackManagementSheet({
               icon="exit-outline"
               label="Unenroll from Track"
               sublabel="Removes enrollment and plan"
-              onPress={handleUnenroll}
+              onPress={() => {
+                tapHaptic();
+                setShowSkillPicker(false);
+                setConfirmAction("unenroll");
+              }}
               loading={unenrolling}
               destructive
               isLast
@@ -674,6 +712,9 @@ const s = StyleSheet.create({
     paddingHorizontal: 14,
     paddingVertical: 12,
   },
+  actionRowDisabled: {
+    opacity: 0.65,
+  },
   actionRowBorder: {
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: BORDER,
@@ -759,6 +800,66 @@ const s = StyleSheet.create({
     fontSize: 11,
     color: colors.text.muted,
     marginTop: 1,
+  },
+  confirmBox: {
+    marginHorizontal: 16,
+    marginTop: 14,
+    padding: 14,
+    borderRadius: 16,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: `${colors.primary[500]}30`,
+    backgroundColor: colors.background.surface,
+  },
+  confirmIcon: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: `${colors.primary[500]}12`,
+    marginBottom: 10,
+  },
+  confirmTextWrap: {
+    marginBottom: 12,
+  },
+  confirmTitle: {
+    fontSize: 15,
+    fontWeight: "800",
+    color: colors.text.primary,
+  },
+  confirmBody: {
+    fontSize: 12,
+    lineHeight: 18,
+    color: colors.text.muted,
+    marginTop: 4,
+  },
+  confirmButtons: {
+    flexDirection: "row",
+  },
+  confirmButton: {
+    flex: 1,
+    minHeight: 40,
+    borderRadius: 12,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  confirmButtonLeft: {
+    marginRight: 8,
+  },
+  confirmCancel: {
+    backgroundColor: colors.background.card,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: BORDER,
+  },
+  confirmCancelText: {
+    fontSize: 13,
+    fontWeight: "700",
+    color: colors.text.secondary,
+  },
+  confirmActionText: {
+    fontSize: 13,
+    fontWeight: "800",
+    color: "#FFFFFF",
   },
   // ── Bottom padding ──
   bottomPad: {

@@ -70,6 +70,15 @@ class Settings(BaseSettings):
     # JWT / general secret
     SECRET_KEY: str
 
+    # Email verification through Resend. If RESEND_API_KEY is empty in
+    # development, verification codes are logged and returned by the API so
+    # local laptop setup still works.
+    RESEND_API_KEY: str = ""
+    RESEND_API_URL: str = "https://api.resend.com"
+    RESEND_FROM_EMAIL: str = "verify@yourdomain.com"
+    RESEND_FROM_NAME: str = "V-Prep"
+    RESEND_REPLY_TO: str = ""
+
     @property
     def origins_list(self) -> list[str]:
         return [origin.strip() for origin in self.ALLOWED_ORIGINS.split(",") if origin.strip()]
@@ -81,6 +90,10 @@ class Settings(BaseSettings):
     @property
     def ai_configured(self) -> bool:
         return self.AI_PROVIDER == "ollama" and bool(self.OLLAMA_BASE_URL and self.OLLAMA_MODEL)
+
+    @property
+    def resend_configured(self) -> bool:
+        return bool(self.RESEND_API_KEY and self.RESEND_FROM_EMAIL)
 
 
 @lru_cache()

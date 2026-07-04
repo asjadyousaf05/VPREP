@@ -115,10 +115,11 @@ export function useNotifications() {
 
     responseListenerRef.current = Notifications.addNotificationResponseReceivedListener((response) => {
       const data = response.notification.request.content.data as Record<string, unknown>;
-      if (__DEV__) console.log("[useNotifications] tapped:", data?.type, data?.session_id);
+      if (__DEV__) console.log("[useNotifications] tapped:", data?.type, data?.session_id ?? data?.track_id);
 
       const type = data?.type as string | undefined;
       const sessionId = data?.session_id as string | undefined;
+      const trackId = data?.track_id as string | undefined;
 
       if (
         (type === "voice_result" || type === "coding_result" || type === "technical_result") &&
@@ -126,6 +127,10 @@ export function useNotifications() {
         sessionId.length > 0
       ) {
         router.push(`/(app)/interview/results/${sessionId}`);
+      }
+
+      if (type === "assessment_result" && typeof trackId === "string" && trackId.length > 0) {
+        router.push(`/assessment/${trackId}`);
       }
     });
 

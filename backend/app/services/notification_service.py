@@ -216,6 +216,39 @@ async def send_technical_result_notification(
     )
 
 
+async def send_assessment_result_notification(
+    user_id: str, score: int, track_id: str, assessment_id: str, plan_id: str | None, db: AsyncIOMotorDatabase
+) -> None:
+    """Notify the user that their async skill assessment result is ready."""
+    token = await _get_user_push_token(user_id, db)
+    if not token:
+        return
+
+    if score >= 80:
+        title = "Assessment Score Ready"
+        body = f"Strong work. Your skill assessment score is {score}/100. Tap to review your score and plan."
+    elif score >= 60:
+        title = "Assessment Score Ready"
+        body = f"Your skill assessment score is {score}/100. Tap to review your feedback and plan."
+    else:
+        title = "Assessment Score Ready"
+        body = f"Your assessment is scored: {score}/100. Review your feedback and personalized plan."
+
+    await send_push(
+        [token],
+        title=title,
+        body=body,
+        data={
+            "type": "assessment_result",
+            "score": score,
+            "track_id": track_id,
+            "assessment_id": assessment_id,
+            "plan_id": plan_id,
+        },
+        channel_id="results",
+    )
+
+
 async def send_daily_reminder(user_id: str, streak_days: int, db: AsyncIOMotorDatabase) -> None:
     """Daily practice reminder — called by a scheduled job."""
     token = await _get_user_push_token(user_id, db)

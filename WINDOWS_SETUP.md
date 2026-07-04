@@ -93,3 +93,22 @@ To seed demo dashboard data too:
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\setup-windows.ps1 -SeedDemoData
 ```
+
+## Email/password login
+
+Email/password registration works locally even without an email provider. When
+`RESEND_API_KEY` is empty and `ENVIRONMENT` is development, the backend logs the
+verification code and the mobile app shows it as a local setup code.
+
+For real email delivery on any laptop, create a Resend API key, add and verify
+your sending domain in Resend, then fill these values in `backend\.env`:
+
+```text
+RESEND_API_KEY=
+RESEND_API_URL=https://api.resend.com
+RESEND_FROM_EMAIL=verify@yourdomain.com
+RESEND_FROM_NAME=V-Prep
+RESEND_REPLY_TO=
+```
+
+Do not commit the real `RESEND_API_KEY` to GitHub.

@@ -12,6 +12,24 @@ function describeToken(token: string | null | undefined) {
   };
 }
 
+export interface EmailAuthResult {
+  token: string;
+  user: User;
+}
+
+export interface EmailVerificationStart {
+  message: string;
+  email: string;
+  verificationRequired: boolean;
+  devVerificationCode?: string | null;
+}
+
+export interface EmailPasswordRegisterInput {
+  displayName: string;
+  email: string;
+  password: string;
+}
+
 // POST /api/v1/auth/sync — upserts the Firebase-authenticated user in MongoDB
 // and returns the canonical backend user record. When a fresh Firebase token is
 // available, pass it explicitly so a stale stored token cannot be sent instead.
@@ -80,6 +98,48 @@ export async function getMe(): Promise<User> {
     });
   }
   return response.data;
+}
+
+// POST /api/v1/auth/register — creates a password account and sends a code.
+export async function registerWithEmailPassword(
+  input: EmailPasswordRegisterInput
+): Promise<EmailVerificationStart> {
+  const { data } = await api.post<EmailVerificationStart>("/api/v1/auth/register", {
+    display_name: input.displayName,
+    email: input.email,
+    password: input.password,
+  });
+  return data;
+}
+
+// POST /api/v1/auth/login — signs in a verified password account.
+export async function loginWithEmailPassword(
+  email: string,
+  password: string
+): Promise<EmailAuthResult> {
+  const { data } = await api.post<EmailAuthResult>("/api/v1/auth/login", {
+    email,
+    password,
+  });
+  return data;
+}
+
+// POST /api/v1/auth/verify-email — verifies a code and returns a session.
+export async function verifyEmailCode(email: string, code: string): Promise<EmailAuthResult> {
+  const { data } = await api.post<EmailAuthResult>("/api/v1/auth/verify-email", {
+    email,
+    code,
+  });
+  return data;
+}
+
+// POST /api/v1/auth/resend-verification — sends a fresh code.
+export async function resendEmailVerification(email: string): Promise<EmailVerificationStart> {
+  const { data } = await api.post<EmailVerificationStart>(
+    "/api/v1/auth/resend-verification",
+    { email }
+  );
+  return data;
 }
 
 // POST /api/v1/auth/promote — superadmin-only role change for another user.

@@ -9,9 +9,10 @@ import BrandedHeader from "../../components/ui/BrandedHeader";
 
 import EmptyState from "../../components/ui/EmptyState";
 import Skeleton from "../../components/ui/Skeleton";
+import * as assessmentService from "../../services/assessment.service";
 import * as enrollmentService from "../../services/enrollment.service";
 import * as interviewService from "../../services/interview.service";
-import type { Enrollment, InterviewSessionResult, TrackId } from "../../types";
+import type { InterviewSessionResult, Track, TrackId } from "../../types";
 import { colors, radius, shadows, trackColors } from "../../constants/theme";
 import { tapHaptic } from "../../lib/haptics";
 
@@ -39,6 +40,11 @@ const MODE_LABELS: Record<string, string> = {
 
 const ENROLLED_QUERY_KEY = ["tracks", "enrolled"];
 const ALL_FILTER = "all" as const;
+const ASSESSMENT_STATUS_LABEL: Record<string, string> = {
+  pending: "Queued for scoring",
+  processing: "Scoring in progress",
+  failed: "Scoring failed",
+};
 
 function scoreMeta(score: number): { color: string; label: string } {
   if (score >= 75) return { color: colors.success, label: "Strong" };
@@ -56,6 +62,85 @@ function formatDuration(totalSeconds: number): string {
 interface SessionCardProps {
   session: InterviewSessionResult;
   onPress: () => void;
+}
+
+interface AssessmentResultItem {
+  trackId: TrackId;
+  trackName: string;
+  color: string;
+  result: assessmentService.GetResultResult["result"];
+  scoringStatus: assessmentService.AssessmentScoringStatus | null;
+  scoringError: string | null;
+}
+
+interface AssessmentCardProps {
+  item: AssessmentResultItem;
+  onPress: () => void;
+}
+
+function AssessmentCard({ item, onPress }: AssessmentCardProps) {
+  const isPending = item.scoringStatus === "pending" || item.scoringStatus === "processing";
+  const isFailed = item.scoringStatus === "failed";
+  const hasCompletedResult = Boolean(item.result && !isPending && !isFailed);
+  const meta = hasCompletedResult && item.result ? scoreMeta(item.result.score) : null;
+  const accent = isFailed ? colors.danger : meta?.color ?? item.color;
+
+  const handlePress = () => {
+    tapHaptic();
+    onPress();
+  };
+
+  return (
+    <TouchableOpacity
+      onPress={handlePress}
+      activeOpacity={0.85}
+      className="flex-row items-center bg-background-card border border-border-soft rounded-2xl p-4 mb-3"
+      style={{ ...shadows.card, borderLeftWidth: 4, borderLeftColor: accent }}
+    >
+      <View
+        className="w-12 h-12 rounded-full items-center justify-center mr-3"
+        style={{ backgroundColor: `${accent}26` }}
+      >
+        {hasCompletedResult && item.result ? (
+          <Text className="text-base font-bold" style={{ color: accent }}>
+            {item.result.score}
+          </Text>
+        ) : (
+          <Ionicons
+            name={isFailed ? "alert-circle-outline" : "time-outline"}
+            size={22}
+            color={accent}
+          />
+        )}
+      </View>
+
+      <View className="flex-1">
+        <View className="flex-row items-center gap-1.5">
+          <View className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: item.color }} />
+          <Text className="text-text-primary text-sm font-bold">{item.trackName}</Text>
+          <Text className="text-text-muted text-xs">· Skill Assessment</Text>
+        </View>
+        <Text className="text-text-muted text-xs mt-1">
+          {hasCompletedResult && item.result
+            ? `${item.result.skillLevel[0].toUpperCase()}${item.result.skillLevel.slice(1)} · ${new Date(item.result.createdAt).toLocaleDateString(undefined, {
+                month: "short",
+                day: "numeric",
+                year: "numeric",
+              })}`
+            : isFailed
+              ? item.scoringError ?? "Scoring could not be completed."
+              : ASSESSMENT_STATUS_LABEL[item.scoringStatus ?? "pending"] ?? "Scoring in progress"}
+        </Text>
+      </View>
+
+      <View className="items-end">
+        <Text className="text-xs font-semibold" style={{ color: accent }}>
+          {hasCompletedResult && item.result ? `${item.result.score}/100` : isPending ? "Scoring" : "Failed"}
+        </Text>
+        <Ionicons name="chevron-forward" size={16} color={colors.text.muted} style={{ marginTop: 6 }} />
+      </View>
+    </TouchableOpacity>
+  );
 }
 
 function SessionCard({ session, onPress }: SessionCardProps) {
@@ -120,31 +205,81 @@ export default function ProgressScreen() {
   const queryClient = useQueryClient();
   const [trackFilter, setTrackFilter] = useState<TrackId | typeof ALL_FILTER>(ALL_FILTER);
 
-  const enrolledQuery = useQuery<Enrollment[]>({
-    queryKey: ENROLLED_QUERY_KEY,
-    queryFn: enrollmentService.getEnrollments,
+  const tracksQuery = useQuery<Track[]>({
+    queryKey: ["tracks"],
+    queryFn: enrollmentService.getTracks,
   });
-  const enrollments = (enrolledQuery.data ?? []) as Enrollment[];
+  const tracks = useMemo(() => tracksQuery.data ?? [], [tracksQuery.data]);
 
   const historyQuery = useQuery<InterviewSessionResult[]>({
     queryKey: ["interview", "history"],
     queryFn: () => interviewService.getHistory(),
   });
-  const sessions = (historyQuery.data ?? []) as InterviewSessionResult[];
+  const sessions = useMemo(() => historyQuery.data ?? [], [historyQuery.data]);
+  const assessmentTrackIds = useMemo(
+    () => tracks.map((track) => track.id).sort(),
+    [tracks]
+  );
 
-  // Phase 7 polish: pull-to-refresh invalidates both queries.
-  const refreshing = enrolledQuery.isRefetching || historyQuery.isRefetching;
+  const assessmentQuery = useQuery<AssessmentResultItem[]>({
+    queryKey: ["assessment", "results", assessmentTrackIds],
+    enabled: assessmentTrackIds.length > 0,
+    queryFn: async () => {
+      const results = await Promise.all(
+        tracks.map(async (track) => {
+          const data = await assessmentService.getResult(track.id);
+          return {
+            trackId: track.id,
+            trackName: track.name,
+            color: trackColors[track.id] ?? track.color ?? colors.primary[500],
+            result: data.result,
+            scoringStatus: data.scoringStatus,
+            scoringError: data.scoringError,
+          } satisfies AssessmentResultItem;
+        })
+      );
+      return results.filter(
+        (item) =>
+          item.result ||
+          item.scoringStatus === "pending" ||
+          item.scoringStatus === "processing" ||
+          item.scoringStatus === "failed"
+      );
+    },
+    refetchInterval: (query) =>
+      query.state.data?.some(
+        (item) => item.scoringStatus === "pending" || item.scoringStatus === "processing"
+      )
+        ? 7000
+        : false,
+  });
+  const assessmentItems = useMemo(() => assessmentQuery.data ?? [], [assessmentQuery.data]);
+
+  // Phase 7 polish: pull-to-refresh invalidates result-related queries.
+  const refreshing =
+    tracksQuery.isRefetching ||
+    historyQuery.isRefetching ||
+    assessmentQuery.isRefetching;
   const onRefresh = useCallback(() => {
     queryClient.invalidateQueries({ queryKey: ENROLLED_QUERY_KEY });
+    queryClient.invalidateQueries({ queryKey: ["tracks"] });
     queryClient.invalidateQueries({ queryKey: ["interview", "history"] });
+    queryClient.invalidateQueries({ queryKey: ["assessment", "results"] });
   }, [queryClient]);
 
   const filteredSessions = useMemo(
     () => (trackFilter === ALL_FILTER ? sessions : sessions.filter((s) => s.trackId === trackFilter)),
     [sessions, trackFilter]
   );
+  const filteredAssessmentItems = useMemo(
+    () =>
+      trackFilter === ALL_FILTER
+        ? assessmentItems
+        : assessmentItems.filter((item) => item.trackId === trackFilter),
+    [assessmentItems, trackFilter]
+  );
 
-  const isLoading = enrolledQuery.isLoading || historyQuery.isLoading;
+  const isLoading = tracksQuery.isLoading || historyQuery.isLoading || assessmentQuery.isLoading;
 
   if (isLoading) {
     // Phase 7 polish: skeleton shaped like filter pills + session cards.
@@ -152,7 +287,7 @@ export default function ProgressScreen() {
       <View className="flex-1 bg-background">
       <BrandedHeader
         title="Results"
-        subtitle="Your interview history"
+        subtitle="Assessment scores and interview history"
         rightIcon2="notifications-outline"
         onRightPress2={() => router.push("/(app)/notifications")}
       />
@@ -182,34 +317,34 @@ export default function ProgressScreen() {
     );
   }
 
-  if (sessions.length === 0) {
+  if (sessions.length === 0 && assessmentItems.length === 0) {
     return (
       <View className="flex-1 bg-background">
       <BrandedHeader
         title="Results"
-        subtitle="Your interview history"
+        subtitle="Assessment scores and interview history"
         rightIcon2="notifications-outline"
         onRightPress2={() => router.push("/(app)/notifications")}
       />
       <SafeAreaView className="flex-1">
         <EmptyState
           icon="trending-up-outline"
-          title="No progress yet"
-          message="Complete your first mock interview to see your progress here."
-          actionLabel="Start a Mock Interview"
-          onAction={() => router.push("/(app)/interview")}
+          title="No results yet"
+          message="Take a skill assessment or complete a mock interview to see your progress here."
+          actionLabel="Browse Tracks"
+          onAction={() => router.push("/(app)/tracks")}
         />
       </SafeAreaView>
       </View>
     );
   }
 
-  const filterOptions: Array<{ id: TrackId | typeof ALL_FILTER; label: string; color: string }> = [
+  const filterOptions: { id: TrackId | typeof ALL_FILTER; label: string; color: string }[] = [
     { id: ALL_FILTER, label: "All", color: colors.primary[500] },
-    ...enrollments.map((enrollment) => ({
-      id: enrollment.trackId,
-      label: enrollment.track.name,
-      color: trackColors[enrollment.trackId] ?? enrollment.track.color ?? colors.primary[500],
+    ...tracks.map((track) => ({
+      id: track.id,
+      label: track.name,
+      color: trackColors[track.id] ?? track.color ?? colors.primary[500],
     })),
   ];
 
@@ -217,7 +352,7 @@ export default function ProgressScreen() {
     <View className="flex-1 bg-background">
       <BrandedHeader
         title="Results"
-        subtitle="Your interview history"
+        subtitle="Assessment scores and interview history"
         rightIcon2="notifications-outline"
         onRightPress2={() => router.push("/(app)/notifications")}
       />
@@ -237,7 +372,7 @@ export default function ProgressScreen() {
         >
           <Text className="text-text-primary text-3xl font-bold">Your Results</Text>
           <Text className="text-text-secondary text-base mt-2 leading-6">
-            Every completed mock interview, scored by your local AI backend.
+            Skill assessments and mock interviews, scored by your local AI backend.
           </Text>
         </AnimatedView>
 
@@ -279,7 +414,27 @@ export default function ProgressScreen() {
           </ScrollView>
         ) : null}
 
-        <View className="mt-6">
+        {filteredAssessmentItems.length > 0 ? (
+          <View className="mt-6">
+            <Text className="text-text-primary text-lg font-bold mb-3">Skill Assessment</Text>
+            {filteredAssessmentItems.map((item, index) => (
+              <AnimatedView
+                key={`assessment-${item.trackId}`}
+                from={{ opacity: 0, translateY: 10 }}
+                animate={{ opacity: 1, translateY: 0 }}
+                transition={{ type: "timing", duration: 240, delay: index * 50 }}
+              >
+                <AssessmentCard
+                  item={item}
+                  onPress={() => router.push(`/assessment/${item.trackId}`)}
+                />
+              </AnimatedView>
+            ))}
+          </View>
+        ) : null}
+
+        <View className={filteredAssessmentItems.length > 0 ? "mt-3" : "mt-6"}>
+          <Text className="text-text-primary text-lg font-bold mb-3">Mock Interviews</Text>
           {filteredSessions.length === 0 ? (
             <EmptyState
               icon="mic-off-outline"

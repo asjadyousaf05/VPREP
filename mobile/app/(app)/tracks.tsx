@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { FlatList, RefreshControl, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
@@ -10,6 +10,7 @@ import BrandedHeader from "../../components/ui/BrandedHeader";
 import ErrorState from "../../components/ui/ErrorState";
 import Skeleton from "../../components/ui/Skeleton";
 import RolePickerModal, { type RoleSelectionResult } from "../../components/tracks/RolePickerModal";
+import * as assessmentService from "../../services/assessment.service";
 import * as enrollmentService from "../../services/enrollment.service";
 import { useAppStore } from "../../stores/app.store";
 import type { Enrollment, TargetRole, Track, TrackId } from "../../types";
@@ -17,10 +18,12 @@ import { colors, radius } from "../../constants/theme";
 
 const TRACKS_QUERY_KEY = ["tracks"];
 const ENROLLED_QUERY_KEY = ["tracks", "enrolled"];
+type TrackAssessmentStatusMap = Record<string, assessmentService.AssessmentScoringStatus | null>;
 
 export default function TracksScreen() {
   const router = useRouter();
   const queryClient = useQueryClient();
+  const setEnrollments = useAppStore((s) => s.setEnrollments);
   // Static catalog data — never changes at runtime, cache indefinitely.
   const tracksQuery = useQuery<Track[]>({
     queryKey: TRACKS_QUERY_KEY,
@@ -31,11 +34,13 @@ export default function TracksScreen() {
   const enrolledQuery = useQuery<Enrollment[]>({
     queryKey: ENROLLED_QUERY_KEY,
     queryFn: enrollmentService.getEnrollments,
+    staleTime: 0,
+    refetchOnMount: "always",
   });
 
   // Track id currently mid-flight for the lazy "check assessment → enroll or
   // navigate" sequence below — drives that one card's button spinner.
-  const [busyTrackId, setBusyTrackId] = useState<TrackId | null>(null);
+  const [busyTrackId] = useState<TrackId | null>(null);
 
   // The track whose target-role picker is open. Starting a new track asks for
   // the role FIRST so the assessment + plan personalize to it from the start.
@@ -51,9 +56,38 @@ export default function TracksScreen() {
   // Same TanStack Query / TypeScript `NoInfer` mismatch documented at length
   // in `(app)/plan/[trackId].tsx` — `data` infers as `any` under this repo's
   // `typescript ~5.3.3`. Same minimal fix: an explicit assertion.
-  const tracks = (tracksQuery.data ?? []) as Track[];
-  const enrollments = (enrolledQuery.data ?? []) as Enrollment[];
-  const enrollmentByTrackId = new Map(enrollments.map((enrollment) => [enrollment.trackId, enrollment]));
+  const tracks = useMemo(() => (tracksQuery.data ?? []) as Track[], [tracksQuery.data]);
+  const enrollments = useMemo(() => (enrolledQuery.data ?? []) as Enrollment[], [enrolledQuery.data]);
+  useEffect(() => {
+    if (enrolledQuery.data) {
+      setEnrollments(enrolledQuery.data);
+    }
+  }, [enrolledQuery.data, setEnrollments]);
+  const enrollmentByTrackId = useMemo(
+    () => new Map(enrollments.map((enrollment) => [enrollment.trackId, enrollment])),
+    [enrollments]
+  );
+  const trackIds = useMemo(() => tracks.map((track) => track.id).sort(), [tracks]);
+  const assessmentStatusQuery = useQuery<TrackAssessmentStatusMap>({
+    queryKey: ["assessment", "track-status", trackIds],
+    enabled: trackIds.length > 0,
+    queryFn: async () => {
+      const entries = await Promise.all(
+        tracks.map(async (track) => {
+          const status = await assessmentService.getResult(track.id);
+          return [track.id, status.scoringStatus] as const;
+        })
+      );
+      return Object.fromEntries(entries) as TrackAssessmentStatusMap;
+    },
+    refetchInterval: (query) =>
+      Object.values(query.state.data ?? {}).some(
+        (status) => status === "pending" || status === "processing"
+      )
+        ? 7000
+        : false,
+  });
+  const assessmentStatusByTrackId = assessmentStatusQuery.data ?? {};
 
   // -------------------------------------------------------------------------
   // Tap logic.
@@ -63,6 +97,11 @@ export default function TracksScreen() {
   // session is personalized to the chosen role from question 1.
   // -------------------------------------------------------------------------
   const handleTrackPress = (track: Track, enrollment: Enrollment | null) => {
+    const assessmentStatus = assessmentStatusByTrackId[track.id];
+    if (assessmentStatus === "pending" || assessmentStatus === "processing") {
+      router.push(`/assessment/${track.id}`);
+      return;
+    }
     if (enrollment) {
       router.push(`/plan/${track.id}`);
       return;
@@ -91,6 +130,7 @@ export default function TracksScreen() {
       pathname: "/assessment/[trackId]",
       params: {
         trackId: track.id,
+        fresh: "1",
         ...(selection.targetRoleId ? { roleId: selection.targetRoleId } : {}),
         ...(selection.targetRole ? { role: selection.targetRole } : {}),
       },
@@ -103,13 +143,14 @@ export default function TracksScreen() {
   // introduces no new data-flow). `isRefetching` (not `isFetching`, which is
   // also true during the very first load) drives the spinner so it doesn't
   // double up with the skeleton below.
-  const refreshing = tracksQuery.isRefetching || enrolledQuery.isRefetching;
+  const refreshing = tracksQuery.isRefetching || enrolledQuery.isRefetching || assessmentStatusQuery.isRefetching;
   const onRefresh = useCallback(() => {
     queryClient.invalidateQueries({ queryKey: TRACKS_QUERY_KEY });
     queryClient.invalidateQueries({ queryKey: ENROLLED_QUERY_KEY });
+    queryClient.invalidateQueries({ queryKey: ["assessment", "track-status"] });
   }, [queryClient]);
 
-  if (tracksQuery.isLoading || enrolledQuery.isLoading) {
+  if (tracksQuery.isLoading || enrolledQuery.isLoading || assessmentStatusQuery.isLoading) {
     // Phase 7 polish: skeleton rows shaped like `TrackCard` (icon chip +
     // title/description lines + pill) instead of a blocking full-screen
     // spinner — gives the user an immediate sense of the page's layout
@@ -199,6 +240,7 @@ export default function TracksScreen() {
           }
           renderItem={({ item, index }) => {
             const enrollment = enrollmentByTrackId.get(item.id) ?? null;
+            const assessmentStatus = assessmentStatusByTrackId[item.id] ?? null;
             return (
               <AnimatedView
                 from={{ opacity: 0, translateY: 16 }}
@@ -208,6 +250,7 @@ export default function TracksScreen() {
                 <TrackCard
                   track={item}
                   enrollment={enrollment}
+                  assessmentStatus={assessmentStatus}
                   onPress={() => handleTrackPress(item, enrollment)}
                   enrolling={busyTrackId === item.id}
                 />

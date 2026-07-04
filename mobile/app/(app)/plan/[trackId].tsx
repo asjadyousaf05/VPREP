@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { RefreshControl, ScrollView, Text, TouchableOpacity, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import AnimatedView from "../../../components/ui/AnimatedView";
 import Toast from "react-native-toast-message";
@@ -15,10 +15,10 @@ import PlanDayCard from "../../../components/assessment/PlanDayCard";
 import RolePickerModal, { type RoleSelectionResult } from "../../../components/tracks/RolePickerModal";
 import TrackManagementSheet from "../../../components/tracks/TrackManagementSheet";
 import { useAppStore } from "../../../stores/app.store";
-import { getPlan } from "../../../services/assessment.service";
+import { getPlan, getResult } from "../../../services/assessment.service";
 import * as enrollmentService from "../../../services/enrollment.service";
-import type { PersonalizedPlan, PlanWeek, SkillLevel, TargetRole, TrackId } from "../../../types";
-import { colors, radius, shadows } from "../../../constants/theme";
+import type { Enrollment, PersonalizedPlan, PlanWeek, SkillLevel, TargetRole, TrackId } from "../../../types";
+import { colors, radius } from "../../../constants/theme";
 import { errorHaptic, successHaptic, tapHaptic } from "../../../lib/haptics";
 
 // Mirrors the placeholder display names used on the track-selection screen
@@ -112,11 +112,13 @@ function WeekAccordion({ week, expanded, onToggle, currentDay }: WeekAccordionPr
 export default function PlanScreen() {
   const { trackId } = useLocalSearchParams<{ trackId: TrackId }>();
   const router = useRouter();
+  const queryClient = useQueryClient();
 
   const enrolledTrackIds = useAppStore((s) => s.enrolledTrackIds);
   const isEnrolled = enrolledTrackIds.includes(trackId);
   // Phase 4 addition — needed by the unenroll flow in the header menu below.
   const removeEnrollment = useAppStore((s) => s.removeEnrollment);
+  const setEnrollments = useAppStore((s) => s.setEnrollments);
   // Per-track target role: read this track's enrollment and keep it editable.
   const enrollment = useAppStore((s) => s.enrollments.find((item) => item.trackId === trackId));
   const updateEnrollment = useAppStore((s) => s.updateEnrollment);
@@ -176,6 +178,21 @@ export default function PlanScreen() {
   // point before any sessions have been completed.
   const currentDay = enrollment?.currentDay ?? 1;
 
+  const refreshTrackState = useCallback(() => {
+    queryClient.invalidateQueries({ queryKey: ["tracks", "enrolled"] });
+    queryClient.invalidateQueries({ queryKey: ["plan", trackId] });
+    queryClient.invalidateQueries({ queryKey: ["assessment"] });
+    queryClient.invalidateQueries({ queryKey: ["assessmentResult", trackId] });
+  }, [queryClient, trackId]);
+
+  const handleEnrollmentUpdated = useCallback(
+    (updated: NonNullable<typeof enrollment>) => {
+      updateEnrollment(updated);
+      refreshTrackState();
+    },
+    [updateEnrollment, refreshTrackState]
+  );
+
   const [expandedWeek, setExpandedWeek] = useState<number | null>(1);
 
   const planQuery = useQuery<PersonalizedPlan>({
@@ -184,7 +201,21 @@ export default function PlanScreen() {
     retry: false,
   });
 
+  const assessmentQuery = useQuery({
+    queryKey: ["assessmentResult", trackId],
+    queryFn: () => getResult(trackId),
+    retry: false,
+    refetchInterval: (query) => {
+      const status = query.state.data?.scoringStatus;
+      return status === "pending" || status === "processing" ? 7000 : false;
+    },
+  });
+
   const trackName = TRACK_NAMES[trackId] ?? "Track";
+  const pendingStatus = assessmentQuery.data?.scoringStatus;
+  const scoringPending = pendingStatus === "pending" || pendingStatus === "processing";
+  const scoringFailed = pendingStatus === "failed";
+  const completedPlan = assessmentQuery.data?.plan ?? null;
 
   const toggleWeek = (weekNumber: number) => {
     setExpandedWeek((current) => (current === weekNumber ? null : weekNumber));
@@ -194,7 +225,8 @@ export default function PlanScreen() {
   const refreshing = planQuery.isRefetching;
   const onRefresh = useCallback(() => {
     planQuery.refetch();
-  }, [planQuery]);
+    assessmentQuery.refetch();
+  }, [planQuery, assessmentQuery]);
 
   // Opens the professional Track Management bottom sheet
   const handleOpenTrackMenu = () => {
@@ -205,10 +237,28 @@ export default function PlanScreen() {
   // Called by the management sheet after unenrolling
   const handleUnenrolled = useCallback(() => {
     removeEnrollment(trackId);
+    queryClient.setQueryData<Enrollment[]>(["tracks", "enrolled"], (current) =>
+      (current ?? []).filter((item) => item.trackId !== trackId)
+    );
+    queryClient.removeQueries({ queryKey: ["plan", trackId] });
+    queryClient.removeQueries({ queryKey: ["assessmentResult", trackId] });
+    queryClient.removeQueries({ queryKey: ["assessment"] });
+    queryClient.removeQueries({ queryKey: ["interview", "history"] });
+    queryClient.invalidateQueries({ queryKey: ["tracks", "enrolled"] });
+    queryClient.invalidateQueries({ queryKey: ["interview"] });
+    enrollmentService
+      .getEnrollments()
+      .then((nextEnrollments) => {
+        setEnrollments(nextEnrollments);
+        queryClient.setQueryData(["tracks", "enrolled"], nextEnrollments);
+      })
+      .catch((error) => {
+        console.error("[PlanScreen] failed to sync enrollments after unenroll:", error);
+      });
     router.replace("/(app)/tracks");
-  }, [removeEnrollment, trackId, router]);
+  }, [removeEnrollment, setEnrollments, trackId, router, queryClient]);
 
-  if (planQuery.isLoading) {
+  if (planQuery.isLoading && !completedPlan) {
     // Phase 7 polish: skeleton shaped like this screen's real layout (summary
     // bar + accordion rows) instead of a blocking full-screen spinner — gives
     // an immediate sense of where content will land while the plan generates.
@@ -245,7 +295,87 @@ export default function PlanScreen() {
     );
   }
 
-  if (planQuery.isError || !planQuery.data) {
+  if (scoringPending || scoringFailed) {
+    return (
+      <SafeAreaView className="flex-1 bg-background">
+        <View className="px-4 pt-4 pb-3 border-b border-border flex-row items-center gap-3">
+          <TouchableOpacity
+            onPress={() => { tapHaptic(); router.back(); }}
+            hitSlop={10}
+            className="h-9 w-9 items-center justify-center rounded-full"
+            style={{ backgroundColor: `${colors.primary[500]}12` }}
+          >
+            <Ionicons name="arrow-back" size={20} color={colors.primary[500]} />
+          </TouchableOpacity>
+          <Text className="text-text-primary text-lg font-bold flex-1">Prep Plan</Text>
+        </View>
+
+        <View className="flex-1 px-6 justify-center">
+          <View className="bg-background-card border border-border rounded-2xl px-5 py-6">
+            <View className="items-center">
+              <View
+                className={`w-14 h-14 rounded-full items-center justify-center mb-4 ${
+                  scoringFailed ? "bg-danger/15" : "bg-primary-500/12"
+                }`}
+              >
+                <Ionicons
+                  name={scoringFailed ? "alert-circle-outline" : "time-outline"}
+                  size={30}
+                  color={scoringFailed ? colors.danger : colors.primary[500]}
+                />
+              </View>
+              <Text className="text-text-primary text-xl font-bold text-center">
+                {scoringFailed ? "Assessment scoring failed" : "Assessment scoring in progress"}
+              </Text>
+              <Text className="text-text-muted text-sm leading-6 text-center mt-2">
+                {scoringFailed
+                  ? assessmentQuery.data?.scoringError ?? "We could not finish scoring this assessment. Please retake it when you are ready."
+                  : "Your assessment has been submitted. Your score and personalized plan will appear here as soon as scoring finishes."}
+              </Text>
+              {!scoringFailed ? (
+                <View className="rounded-full bg-background-surface px-3 py-1.5 mt-4">
+                  <Text className="text-text-secondary text-xs font-semibold">
+                    Status: {pendingStatus === "processing" ? "Scoring in progress" : "Queued for scoring"}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+
+            <View className="mt-6 gap-3">
+              <Button
+                label={assessmentQuery.isRefetching || planQuery.isRefetching ? "Checking" : "Check Again"}
+                loading={assessmentQuery.isRefetching || planQuery.isRefetching}
+                disabled={assessmentQuery.isRefetching || planQuery.isRefetching}
+                onPress={() => {
+                  assessmentQuery.refetch();
+                  planQuery.refetch();
+                }}
+                fullWidth
+              />
+              {assessmentQuery.data?.sessionId ? (
+                <Button
+                  label="Open Assessment"
+                  variant="secondary"
+                  onPress={() => router.push(`/assessment/${trackId}`)}
+                  fullWidth
+                />
+              ) : null}
+              {scoringFailed ? (
+                <Button
+                  label="Retake Assessment"
+                  variant="ghost"
+                  onPress={() => router.push({ pathname: "/assessment/[trackId]", params: { trackId, fresh: "1" } })}
+                  fullWidth
+                />
+              ) : null}
+            </View>
+          </View>
+        </View>
+      </SafeAreaView>
+    );
+  }
+
+  if (planQuery.isError || !(completedPlan ?? planQuery.data)) {
     return (
       <SafeAreaView className="flex-1 bg-background">
         <View className="px-4 pt-4 pb-3 border-b border-border flex-row items-center gap-3">
@@ -264,7 +394,7 @@ export default function PlanScreen() {
           title="No plan yet"
           message="Take the assessment first to generate your personalized prep plan."
           actionLabel="Start Assessment"
-          onAction={() => router.push(`/assessment/${trackId}`)}
+          onAction={() => router.push({ pathname: "/assessment/[trackId]", params: { trackId, fresh: "1" } })}
         />
       </SafeAreaView>
     );
@@ -279,7 +409,7 @@ export default function PlanScreen() {
   // the app to call `useQuery`, which is why the issue surfaces only here. An
   // explicit assertion (rather than bumping `typescript` — a Phase 1 file —
   // and re-running install) keeps this fix local and minimal.
-  const plan = planQuery.data as PersonalizedPlan;
+  const plan = (completedPlan ?? planQuery.data) as PersonalizedPlan;
 
   return (
     <SafeAreaView className="flex-1 bg-background" edges={["bottom", "left", "right"]}>
@@ -403,7 +533,7 @@ export default function PlanScreen() {
           trackId={trackId}
           trackName={trackName}
           enrollment={enrollment}
-          onEnrollmentUpdated={updateEnrollment}
+          onEnrollmentUpdated={handleEnrollmentUpdated}
           onUnenrolled={handleUnenrolled}
           onOpenRolePicker={() => setRoleModalOpen(true)}
           onViewAssessment={() => router.push(`/assessment/${trackId}`)}

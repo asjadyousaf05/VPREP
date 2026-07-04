@@ -21,9 +21,13 @@ async def connect_db() -> None:
     await _db["users"].create_index("email", unique=True)
     await _db["users"].create_index("firebase_uid", unique=True)
 
+    await _db["email_verification_codes"].create_index([("email", 1), ("purpose", 1)])
+    await _db["email_verification_codes"].create_index("expires_at", expireAfterSeconds=0)
+
     await _db["enrollments"].create_index([("user_id", 1), ("track_id", 1)], unique=True)
     # Phase 4: supports `GET /tracks/enrolled` (list-all-for-user, sorted by updated_at)
     await _db["enrollments"].create_index("user_id")
+    await _db["track_unenrollments"].create_index([("user_id", 1), ("track_id", 1)], unique=True)
 
     await _db["sessions"].create_index("user_id")
     await _db["sessions"].create_index("track_id")

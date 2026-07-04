@@ -1,5 +1,6 @@
 import { Stack } from "expo-router";
 import { colors } from "../../constants/theme";
+import { useNotifications } from "../../hooks/useNotifications";
 
 // Phase 3 judgment call: `app/assessment/[trackId].tsx` lives outside the
 // `(app)` tab group (per the spec's file tree) and the root layout renders
@@ -8,6 +9,10 @@ import { colors } from "../../constants/theme";
 // a custom "Exit" action while answering/evaluating (Agent Rule #4) — so this
 // Stack provides that header chrome, styled to match the app's dark theme.
 export default function AssessmentLayout() {
+  // Assessment lives outside the authenticated tab group, so register/listen
+  // here as well for async scoring notifications while this flow is open.
+  useNotifications();
+
   return (
     <Stack
       screenOptions={{

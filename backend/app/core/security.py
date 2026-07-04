@@ -1,10 +1,14 @@
 import base64
+import hashlib
+import hmac
 import json
 import logging
+import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import bcrypt
 import firebase_admin
 from fastapi import HTTPException, status
 from firebase_admin import auth as firebase_auth
@@ -22,6 +26,10 @@ logger = logging.getLogger("vprep.security")
 _DEMO_ALGORITHM = "HS256"
 _DEMO_EXPIRY_DAYS = 30  # long-lived so testers aren't interrupted
 _DEMO_CLAIM = "vprep_demo"  # presence of this claim identifies a demo token
+_LOCAL_AUTH_CLAIM = "vprep_local_auth"
+_LOCAL_AUTH_EXPIRY_DAYS = 14
+_BCRYPT_MAX_PASSWORD_BYTES = 72
+_BCRYPT_ROUNDS = 12
 
 
 def create_demo_token(user_id: str) -> str:
@@ -41,6 +49,19 @@ def create_demo_token(user_id: str) -> str:
     return jwt.encode(payload, settings.SECRET_KEY, algorithm=_DEMO_ALGORITHM)
 
 
+def create_local_auth_token(user_id: str) -> str:
+    """Sign a JWT for password-authenticated users."""
+    settings = get_settings()
+    now = datetime.now(timezone.utc)
+    payload = {
+        "sub": user_id,
+        _LOCAL_AUTH_CLAIM: True,
+        "iat": now,
+        "exp": now + timedelta(days=_LOCAL_AUTH_EXPIRY_DAYS),
+    }
+    return jwt.encode(payload, settings.SECRET_KEY, algorithm=_DEMO_ALGORITHM)
+
+
 def decode_demo_token(token: str) -> dict | None:
     """Try to decode `token` as a demo JWT.
 
@@ -56,6 +77,63 @@ def decode_demo_token(token: str) -> dict | None:
         return None  # valid JWT but not a demo token
     except JWTError:
         return None
+
+
+def decode_local_auth_token(token: str) -> dict | None:
+    """Decode a password-auth JWT, returning None for every other token type."""
+    settings = get_settings()
+    try:
+        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[_DEMO_ALGORITHM])
+        if payload.get(_LOCAL_AUTH_CLAIM):
+            return payload
+        return None
+    except JWTError:
+        return None
+
+
+def _password_bytes(password: str) -> bytes:
+    raw = password.encode("utf-8")
+    if len(raw) > _BCRYPT_MAX_PASSWORD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Password is too long. Please use 72 bytes or fewer.",
+        )
+    return raw
+
+
+def hash_password(password: str) -> str:
+    return bcrypt.hashpw(
+        _password_bytes(password),
+        bcrypt.gensalt(rounds=_BCRYPT_ROUNDS),
+    ).decode("utf-8")
+
+
+def verify_password(password: str, password_hash: str | None) -> bool:
+    if not password_hash:
+        return False
+    try:
+        raw = password.encode("utf-8")
+        if len(raw) > _BCRYPT_MAX_PASSWORD_BYTES:
+            return False
+        return bcrypt.checkpw(raw, password_hash.encode("utf-8"))
+    except (TypeError, ValueError):
+        return False
+
+
+def generate_verification_code() -> str:
+    return f"{secrets.randbelow(1_000_000):06d}"
+
+
+def hash_verification_code(email: str, code: str) -> str:
+    settings = get_settings()
+    message = f"{email.strip().lower()}:{code.strip()}".encode("utf-8")
+    key = settings.SECRET_KEY.encode("utf-8")
+    return hmac.new(key, message, hashlib.sha256).hexdigest()
+
+
+def verify_verification_code(email: str, code: str, code_hash: str) -> bool:
+    expected = hash_verification_code(email, code)
+    return hmac.compare_digest(expected, code_hash)
 
 
 def init_firebase() -> None:

@@ -291,13 +291,56 @@ async def update_progress(
 
 
 async def unenroll(user_id: str, track_id: str, db: AsyncIOMotorDatabase) -> None:
-    """Delete the enrollment document for this user+track. Raises 404 if absent."""
-    result = await db["enrollments"].delete_one({"user_id": user_id, "track_id": track_id})
-    if result.deleted_count == 0:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="You are not enrolled in this track.",
-        )
+    """Remove a track from the candidate's active learning state.
+
+    Unenroll is intentionally stronger than "hide this card": all user-specific
+    prep state for this track is removed so the next start is a clean attempt
+    that requires a fresh self-assessment.
+    """
+    now = datetime.now(timezone.utc)
+    await db["track_unenrollments"].update_one(
+        {"user_id": user_id, "track_id": track_id},
+        {
+            "$set": {
+                "user_id": user_id,
+                "track_id": track_id,
+                "unenrolled_at": now,
+                "updated_at": now,
+            }
+        },
+        upsert=True,
+    )
+    await db["enrollments"].delete_one({"user_id": user_id, "track_id": track_id})
+
+    session_ids: list[str] = []
+    async for session in db["sessions"].find(
+        {"user_id": user_id, "track_id": track_id},
+        {"_id": 1},
+    ):
+        session_ids.append(str(session["_id"]))
+
+    await db["assessment_sessions"].update_many(
+        {
+            "user_id": user_id,
+            "track_id": track_id,
+            "completed": {"$ne": True},
+            "scoring_status": {"$in": ["pending", "processing"]},
+        },
+        {
+            "$set": {
+                "scoring_status": "cancelled",
+                "scoring_error": "Track was unenrolled before scoring completed.",
+                "cancelled_at": now,
+                "updated_at": now,
+            }
+        },
+    )
+    await db["assessment_sessions"].delete_many({"user_id": user_id, "track_id": track_id})
+    await db["plans"].delete_many({"user_id": user_id, "track_id": track_id})
+    await db["assessments"].delete_many({"user_id": user_id, "track_id": track_id})
+    await db["sessions"].delete_many({"user_id": user_id, "track_id": track_id})
+    if session_ids:
+        await db["answer_payloads"].delete_many({"session_id": {"$in": session_ids}})
 
 
 async def reset_progress(user_id: str, track_id: str, db: AsyncIOMotorDatabase) -> dict:

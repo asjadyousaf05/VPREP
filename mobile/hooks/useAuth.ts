@@ -11,7 +11,15 @@ import {
 } from "firebase/auth";
 import { firebaseAuth } from "../lib/firebase";
 import { useAuthStore } from "../stores/auth.store";
-import { syncUser } from "../services/auth.service";
+import {
+  loginWithEmailPassword,
+  registerWithEmailPassword,
+  resendEmailVerification as resendEmailVerificationRequest,
+  syncUser,
+  verifyEmailCode as verifyEmailCodeRequest,
+  type EmailPasswordRegisterInput,
+  type EmailVerificationStart,
+} from "../services/auth.service";
 import api, { TOKEN_STORAGE_KEY } from "../services/api";
 import { useAppStore } from "../stores/app.store";
 import { getEnrollments } from "../services/enrollment.service";
@@ -144,8 +152,41 @@ function getBackendErrorMessage(error: unknown, fallback: string) {
 
   const detail = error.response?.data?.detail;
   if (typeof detail === "string") return detail;
+  if (detail && typeof detail === "object" && "message" in detail) {
+    const message = (detail as { message?: unknown }).message;
+    if (typeof message === "string") return message;
+  }
   if (Array.isArray(detail) && detail.length > 0) return "Please check your login details.";
   return error.message || fallback;
+}
+
+function getVerificationChallenge(error: unknown): EmailVerificationStart | null {
+  if (!axios.isAxiosError(error)) return null;
+  const detail = error.response?.data?.detail;
+  if (!detail || typeof detail !== "object") return null;
+
+  const raw = detail as {
+    message?: unknown;
+    email?: unknown;
+    dev_verification_code?: unknown;
+    devVerificationCode?: unknown;
+  };
+  if (typeof raw.email !== "string") return null;
+
+  return {
+    message:
+      typeof raw.message === "string"
+        ? raw.message
+        : "Please verify your email before signing in.",
+    email: raw.email,
+    verificationRequired: true,
+    devVerificationCode:
+      typeof raw.devVerificationCode === "string"
+        ? raw.devVerificationCode
+        : typeof raw.dev_verification_code === "string"
+          ? raw.dev_verification_code
+          : null,
+  };
 }
 
 function isAuthRejected(error: unknown) {
@@ -347,6 +388,32 @@ export function useAuth() {
     } catch {
       // Local state is already cleared; Firebase cleanup can retry later.
     }
+  };
+
+  const completeBackendJwtLogin = async (data: AuthResponsePayload, label: string) => {
+    const { token, user } = normalizeAuthResponse(data);
+
+    if (!token || !user) {
+      throw new Error("Login response did not include a token and user.");
+    }
+
+    const candidateUser = ensureMobileCandidate(user);
+    await setToken(token);
+    api.defaults.headers.common.Authorization = `Bearer ${token}`;
+
+    try {
+      const enrollments = await getEnrollments();
+      setEnrollments(enrollments);
+    } catch (enrollmentError) {
+      if (isAuthRejected(enrollmentError)) {
+        throw enrollmentError;
+      }
+      logAuthDebug(`[useAuth] failed to load enrollments after ${label}`, {
+        message: getBackendErrorMessage(enrollmentError, "Enrollment load failed."),
+      });
+    }
+
+    setUser(candidateUser);
   };
 
   const exchangeGoogleCode = async (code: string) => {
@@ -613,6 +680,86 @@ export function useAuth() {
     }
   };
 
+  const signInWithEmail = async (
+    email: string,
+    password: string
+  ): Promise<EmailVerificationStart | null> => {
+    setError(null);
+    setAccessMessage(null);
+    setIsSigningIn(true);
+    try {
+      const result = await loginWithEmailPassword(email, password);
+      await completeBackendJwtLogin(result, "email login");
+      return null;
+    } catch (err) {
+      await setToken(null);
+      setUser(null);
+      setEnrollments([]);
+
+      const challenge = getVerificationChallenge(err);
+      if (challenge) {
+        return challenge;
+      }
+
+      const message = isMobileRoleAccessError(err)
+        ? MOBILE_ROLE_BLOCK_MESSAGE
+        : getBackendErrorMessage(err, "Email login failed. Please try again.");
+      setError(message);
+      throw err;
+    } finally {
+      setIsSigningIn(false);
+    }
+  };
+
+  const registerWithEmail = async (
+    input: EmailPasswordRegisterInput
+  ): Promise<EmailVerificationStart> => {
+    setError(null);
+    setAccessMessage(null);
+    setIsSigningIn(true);
+    try {
+      return await registerWithEmailPassword(input);
+    } catch (err) {
+      const message = getBackendErrorMessage(err, "Registration failed. Please try again.");
+      setError(message);
+      throw err;
+    } finally {
+      setIsSigningIn(false);
+    }
+  };
+
+  const verifyEmailCode = async (email: string, code: string) => {
+    setError(null);
+    setAccessMessage(null);
+    setIsSigningIn(true);
+    try {
+      const result = await verifyEmailCodeRequest(email, code);
+      await completeBackendJwtLogin(result, "email verification");
+    } catch (err) {
+      await setToken(null);
+      setUser(null);
+      setEnrollments([]);
+      setError(getBackendErrorMessage(err, "Verification failed. Please check the code."));
+      throw err;
+    } finally {
+      setIsSigningIn(false);
+    }
+  };
+
+  const resendEmailVerification = async (email: string): Promise<EmailVerificationStart> => {
+    setError(null);
+    setAccessMessage(null);
+    setIsSigningIn(true);
+    try {
+      return await resendEmailVerificationRequest(email);
+    } catch (err) {
+      setError(getBackendErrorMessage(err, "Could not send a new code."));
+      throw err;
+    } finally {
+      setIsSigningIn(false);
+    }
+  };
+
   const signOut = async () => {
     try {
       await unregisterPushToken();
@@ -630,6 +777,10 @@ export function useAuth() {
   return {
     signInWithGoogle,
     signInWithDemo,
+    signInWithEmail,
+    registerWithEmail,
+    verifyEmailCode,
+    resendEmailVerification,
     signOut,
     isGoogleSignInAvailable: !googleConfigError,
     request,

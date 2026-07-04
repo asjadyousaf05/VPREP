@@ -1,5 +1,8 @@
+import asyncio
 import logging
-from datetime import datetime, timezone
+import re
+import secrets
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from bson import ObjectId
@@ -7,18 +10,31 @@ from bson.errors import InvalidId
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from motor.motor_asyncio import AsyncIOMotorDatabase
-from pydantic import BaseModel
+from pydantic import BaseModel, EmailStr, Field
 from pymongo import ReturnDocument
 
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.dependencies import get_current_user, require_role
-from app.core.security import create_demo_token, verify_firebase_token
+from app.core.security import (
+    create_demo_token,
+    create_local_auth_token,
+    generate_verification_code,
+    hash_password,
+    hash_verification_code,
+    verify_firebase_token,
+    verify_password,
+    verify_verification_code,
+)
 from app.models.user import RoleUpdate, UserResponse
+from app.services.email_service import send_verification_code
 
 router = APIRouter()
 logger = logging.getLogger("vprep.auth")
 sync_bearer_scheme = HTTPBearer(auto_error=False)
+EMAIL_VERIFICATION_PURPOSE = "register"
+EMAIL_VERIFICATION_TTL_MINUTES = 10
+EMAIL_VERIFICATION_MAX_ATTEMPTS = 5
 
 # ---------------------------------------------------------------------------
 # Demo account registry — these users are created on-demand in MongoDB the
@@ -81,6 +97,38 @@ class DemoLoginResponse(BaseModel):
     user: UserResponse
 
 
+class EmailPasswordRegisterRequest(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=8, max_length=128)
+    display_name: str = Field(min_length=2, max_length=80)
+
+
+class EmailPasswordLoginRequest(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=1, max_length=128)
+
+
+class VerifyEmailRequest(BaseModel):
+    email: EmailStr
+    code: str = Field(min_length=6, max_length=6)
+
+
+class ResendEmailVerificationRequest(BaseModel):
+    email: EmailStr
+
+
+class VerificationStartResponse(BaseModel):
+    message: str
+    email: EmailStr
+    verification_required: bool = True
+    dev_verification_code: str | None = None
+
+
+class EmailAuthResponse(BaseModel):
+    token: str
+    user: UserResponse
+
+
 def _serialize_user(user: dict) -> dict:
     """Convert a Mongo user document into an API-shaped dict (_id -> id)."""
     serialized = dict(user)
@@ -91,6 +139,123 @@ def _serialize_user(user: dict) -> dict:
 def _auth_detail(reason: str) -> str:
     settings = get_settings()
     return reason if settings.is_development else "Invalid authentication token."
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _normalize_email(email: str) -> str:
+    return email.strip().lower()
+
+
+def _normalize_display_name(display_name: str) -> str:
+    return re.sub(r"\s+", " ", display_name).strip()
+
+
+def _local_firebase_uid() -> str:
+    return f"local_{secrets.token_urlsafe(24)}"
+
+
+def _verified_firebase_email(decoded_token: dict) -> str:
+    email = _normalize_email(str(decoded_token.get("email") or ""))
+    if not email:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Firebase account does not include an email address.",
+        )
+    if decoded_token.get("email_verified") is not True:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Please verify your Google email before signing in.",
+        )
+    return email
+
+
+def _ensure_password_strength(password: str) -> None:
+    if len(password) < 8:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Password must be at least 8 characters.",
+        )
+    if len(password.encode("utf-8")) > 72:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Password is too long. Please use 72 bytes or fewer.",
+        )
+    if not re.search(r"[A-Za-z]", password) or not re.search(r"\d", password):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Password must include at least one letter and one number.",
+        )
+
+
+def _as_aware_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _dev_code_if_allowed(code: str, delivered: bool) -> str | None:
+    settings = get_settings()
+    if settings.is_development and not delivered:
+        return code
+    return None
+
+
+async def _issue_verification_code(
+    db: AsyncIOMotorDatabase,
+    email: str,
+    display_name: str | None,
+) -> str | None:
+    code = generate_verification_code()
+    now = _now()
+
+    await db["email_verification_codes"].delete_many(
+        {"email": email, "purpose": EMAIL_VERIFICATION_PURPOSE}
+    )
+    await db["email_verification_codes"].insert_one(
+        {
+            "email": email,
+            "purpose": EMAIL_VERIFICATION_PURPOSE,
+            "code_hash": hash_verification_code(email, code),
+            "attempts": 0,
+            "created_at": now,
+            "expires_at": now + timedelta(minutes=EMAIL_VERIFICATION_TTL_MINUTES),
+        }
+    )
+
+    try:
+        delivered = await asyncio.to_thread(send_verification_code, email, code, display_name)
+    except Exception as exc:
+        logger.exception("Failed to send verification email to %s", email)
+        settings = get_settings()
+        if settings.resend_configured or not settings.is_development:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Could not send verification email. Please try again later.",
+            ) from exc
+        delivered = False
+
+    if not delivered and not get_settings().is_development:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Email verification is not configured.",
+        )
+
+    return _dev_code_if_allowed(code, delivered)
+
+
+async def _find_password_user(email: str, db: AsyncIOMotorDatabase) -> dict | None:
+    return await db["users"].find_one({"email": email, "password_hash": {"$exists": True}})
+
+
+def _email_auth_response(user: dict) -> EmailAuthResponse:
+    serialized = _serialize_user(user)
+    return EmailAuthResponse(
+        token=create_local_auth_token(serialized["id"]),
+        user=UserResponse(**serialized),
+    )
 
 
 def _log_sync_authorization_header(
@@ -137,33 +302,259 @@ async def sync_user(
     decoded_token = verify_firebase_token(credentials.credentials)
 
     firebase_uid = decoded_token["uid"]
-    email = decoded_token.get("email", "")
+    email = _verified_firebase_email(decoded_token)
     display_name = decoded_token.get("name") or email.split("@")[0]
     photo_url = decoded_token.get("picture")
 
     now = datetime.now(timezone.utc)
 
-    user = await db["users"].find_one_and_update(
-        {"firebase_uid": firebase_uid},
-        {
-            "$setOnInsert": {
-                "firebase_uid": firebase_uid,
-                "role": "candidate",
-                "profile_complete": False,
-                "created_at": now,
+    user = await db["users"].find_one({"firebase_uid": firebase_uid})
+    if user is not None:
+        user = await db["users"].find_one_and_update(
+            {"_id": user["_id"]},
+            {
+                "$set": {
+                    "email": email,
+                    "display_name": display_name,
+                    "photo_url": photo_url,
+                    "updated_at": now,
+                },
+                "$addToSet": {"auth_providers": "firebase"},
             },
-            "$set": {
-                "email": email,
-                "display_name": display_name,
-                "photo_url": photo_url,
-                "updated_at": now,
-            },
-        },
-        upsert=True,
-        return_document=ReturnDocument.AFTER,
-    )
+            return_document=ReturnDocument.AFTER,
+        )
+    else:
+        existing_by_email = await db["users"].find_one({"email": email})
+        if existing_by_email is not None:
+            user = await db["users"].find_one_and_update(
+                {"_id": existing_by_email["_id"]},
+                {
+                    "$set": {
+                        "firebase_uid": firebase_uid,
+                        "email": email,
+                        "display_name": display_name,
+                        "photo_url": photo_url,
+                        "updated_at": now,
+                    },
+                    "$addToSet": {"auth_providers": "firebase"},
+                },
+                return_document=ReturnDocument.AFTER,
+            )
+        else:
+            user = await db["users"].find_one_and_update(
+                {"firebase_uid": firebase_uid},
+                {
+                    "$setOnInsert": {
+                        "firebase_uid": firebase_uid,
+                        "role": "candidate",
+                        "profile_complete": False,
+                        "created_at": now,
+                    },
+                    "$set": {
+                        "email": email,
+                        "display_name": display_name,
+                        "photo_url": photo_url,
+                        "updated_at": now,
+                    },
+                    "$addToSet": {"auth_providers": "firebase"},
+                },
+                upsert=True,
+                return_document=ReturnDocument.AFTER,
+            )
 
     return _serialize_user(user)
+
+
+@router.post(
+    "/register",
+    response_model=VerificationStartResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def register_with_email_password(
+    payload: EmailPasswordRegisterRequest,
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    """Create or attach a password account, then send a verification code."""
+    email = _normalize_email(str(payload.email))
+    display_name = _normalize_display_name(payload.display_name)
+    _ensure_password_strength(payload.password)
+
+    now = _now()
+    existing = await db["users"].find_one({"email": email})
+    if (
+        existing
+        and existing.get("password_hash")
+        and existing.get("email_password_verified") is True
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account already exists for this email. Please sign in instead.",
+        )
+
+    password_hash = hash_password(payload.password)
+
+    if existing:
+        await db["users"].update_one(
+            {"_id": existing["_id"]},
+            {
+                "$set": {
+                    "display_name": display_name,
+                    "password_hash": password_hash,
+                    "email_password_verified": False,
+                    "updated_at": now,
+                },
+                "$addToSet": {"auth_providers": "password"},
+            },
+        )
+    else:
+        await db["users"].insert_one(
+            {
+                "firebase_uid": _local_firebase_uid(),
+                "email": email,
+                "display_name": display_name,
+                "photo_url": None,
+                "role": "candidate",
+                "profile_complete": False,
+                "password_hash": password_hash,
+                "email_password_verified": False,
+                "auth_providers": ["password"],
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
+
+    dev_code = await _issue_verification_code(db, email, display_name)
+    return VerificationStartResponse(
+        message="Verification code sent. Please check your email.",
+        email=email,
+        dev_verification_code=dev_code,
+    )
+
+
+@router.post("/verify-email", response_model=EmailAuthResponse)
+async def verify_email_code(
+    payload: VerifyEmailRequest,
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    """Verify a registration code and return a logged-in password session."""
+    email = _normalize_email(str(payload.email))
+    code = payload.code.strip()
+    now = _now()
+
+    record = await db["email_verification_codes"].find_one(
+        {"email": email, "purpose": EMAIL_VERIFICATION_PURPOSE},
+        sort=[("created_at", -1)],
+    )
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No active verification code was found. Please request a new code.",
+        )
+
+    expires_at = _as_aware_utc(record["expires_at"])
+    if expires_at <= now:
+        await db["email_verification_codes"].delete_one({"_id": record["_id"]})
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Verification code expired. Please request a new code.",
+        )
+
+    attempts = int(record.get("attempts", 0))
+    if attempts >= EMAIL_VERIFICATION_MAX_ATTEMPTS:
+        await db["email_verification_codes"].delete_one({"_id": record["_id"]})
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many incorrect attempts. Please request a new code.",
+        )
+
+    if not verify_verification_code(email, code, record["code_hash"]):
+        await db["email_verification_codes"].update_one(
+            {"_id": record["_id"]},
+            {"$inc": {"attempts": 1}},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid verification code.",
+        )
+
+    user = await db["users"].find_one_and_update(
+        {"email": email, "password_hash": {"$exists": True}},
+        {
+            "$set": {
+                "email_password_verified": True,
+                "email_verified_at": now,
+                "updated_at": now,
+            },
+            "$addToSet": {"auth_providers": "password"},
+        },
+        return_document=ReturnDocument.AFTER,
+    )
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Password account not found. Please register again.",
+        )
+
+    await db["email_verification_codes"].delete_one({"_id": record["_id"]})
+    return _email_auth_response(user)
+
+
+@router.post("/login", response_model=EmailAuthResponse)
+async def login_with_email_password(
+    payload: EmailPasswordLoginRequest,
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    """Sign in with a verified email/password account."""
+    email = _normalize_email(str(payload.email))
+    user = await _find_password_user(email, db)
+    if user is None or not verify_password(payload.password, user.get("password_hash")):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password.",
+        )
+
+    if user.get("email_password_verified") is not True:
+        dev_code = await _issue_verification_code(db, email, user.get("display_name"))
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "message": "Please verify your email before signing in. We sent a new code.",
+                "email": email,
+                "dev_verification_code": dev_code,
+            },
+        )
+
+    await db["users"].update_one({"_id": user["_id"]}, {"$set": {"last_login_at": _now()}})
+    return _email_auth_response(user)
+
+
+@router.post("/resend-verification", response_model=VerificationStartResponse)
+async def resend_email_verification(
+    payload: ResendEmailVerificationRequest,
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    """Send a fresh verification code for an unverified password account."""
+    email = _normalize_email(str(payload.email))
+    user = await _find_password_user(email, db)
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No password account was found for this email.",
+        )
+
+    if user.get("email_password_verified") is True:
+        return VerificationStartResponse(
+            message="This email is already verified. Please sign in.",
+            email=email,
+            verification_required=False,
+        )
+
+    dev_code = await _issue_verification_code(db, email, user.get("display_name"))
+    return VerificationStartResponse(
+        message="Verification code sent. Please check your email.",
+        email=email,
+        dev_verification_code=dev_code,
+    )
 
 
 @router.get("/me", response_model=UserResponse)

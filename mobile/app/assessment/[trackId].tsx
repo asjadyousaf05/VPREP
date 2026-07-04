@@ -13,6 +13,7 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams, useNavigation, useRouter } from "expo-router";
+import { useQueryClient } from "@tanstack/react-query";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import AnimatedView from "../../components/ui/AnimatedView";
 import Toast from "react-native-toast-message";
@@ -24,10 +25,8 @@ import QuestionCard from "../../components/assessment/QuestionCard";
 import SkillResultCard from "../../components/assessment/SkillResultCard";
 import * as assessmentService from "../../services/assessment.service";
 import type { GenerateQuestionsResult } from "../../services/assessment.service";
-// --- Phase 4 addition: post-assessment auto-enroll ---
 import * as enrollmentService from "../../services/enrollment.service";
 import { useAppStore } from "../../stores/app.store";
-// --- end Phase 4 addition ---
 import type {
   AssessmentQuestion,
   AssessmentResult,
@@ -42,20 +41,26 @@ import { errorHaptic, successHaptic, tapHaptic } from "../../lib/haptics";
 // "checking"          → does a saved result already exist for this track?
 // "loading_questions" → backend is preparing the first progressive question
 // "answering"         → candidate is typing answers, one question at a time
-// "evaluating"        → local AI is scoring all 7 answers + building the plan
+// "evaluating"        → app is submitting answers to the backend
+// "submitted"         → backend accepted answers and scores in the background
 // "result"            → score, skill level, and per-question feedback
 // ---------------------------------------------------------------------------
-type ScreenState = "checking" | "loading_questions" | "answering" | "evaluating" | "result";
+type ScreenState =
+  | "checking"
+  | "loading_questions"
+  | "answering"
+  | "evaluating"
+  | "submitted"
+  | "result";
 
 const QUESTION_COUNT = 7;
 const MIN_ANSWER_CHARS = 12;
 const MAX_ANSWER_CHARS = 700;
 
 const EVALUATING_MESSAGES = [
-  "Reading your answers...",
-  "Evaluating your knowledge...",
-  "Determining your level...",
-  "Building your personal plan...",
+  "Submitting your assessment...",
+  "Saving your answers...",
+  "Starting background scoring...",
 ];
 
 function backendErrorMessage(error: unknown, fallback: string): string {
@@ -182,21 +187,33 @@ function FeedbackAccordionItem({ feedback, index, expanded, onToggle }: Feedback
 }
 
 export default function AssessmentScreen() {
-  const { trackId, roleId, role } = useLocalSearchParams<{
+  const { trackId, roleId, role, fresh } = useLocalSearchParams<{
     trackId: TrackId;
     roleId?: string;
     role?: string;
+    fresh?: string;
   }>();
   const navigation = useNavigation();
   const router = useRouter();
-  // Phase 4 addition — see `submitAssessment` below for the auto-enroll flow.
-  const addEnrollment = useAppStore((s) => s.addEnrollment);
+  const queryClient = useQueryClient();
+  const setEnrollments = useAppStore((s) => s.setEnrollments);
 
   // The target role chosen on the tracks screen before this assessment began.
   // Personalizes the questions and is persisted onto the enrollment afterward.
   const roleSelection = useMemo<assessmentService.AssessmentRoleSelection | undefined>(
     () => (roleId || role ? { targetRoleId: roleId ?? null, targetRole: role ?? null } : undefined),
     [roleId, role]
+  );
+  const forceFreshAssessment = fresh === "1" || fresh === "true";
+  const assessmentRouteKey = useMemo(
+    () =>
+      [
+        trackId,
+        roleSelection?.targetRoleId ?? "",
+        roleSelection?.targetRole ?? "",
+        forceFreshAssessment ? "fresh" : "existing",
+      ].join(":"),
+    [trackId, roleSelection?.targetRoleId, roleSelection?.targetRole, forceFreshAssessment]
   );
 
   const [screenState, setScreenState] = useState<ScreenState>("checking");
@@ -212,11 +229,23 @@ export default function AssessmentScreen() {
 
   // "evaluating" state
   const [evalMessageIndex, setEvalMessageIndex] = useState(0);
+  const [scoringStatus, setScoringStatus] =
+    useState<assessmentService.AssessmentScoringStatus | null>(null);
+  const [scoringError, setScoringError] = useState<string | null>(null);
+  const [checkingScore, setCheckingScore] = useState(false);
 
   // "result" state
   const [result, setResult] = useState<AssessmentResult | null>(null);
   const [plan, setPlan] = useState<PersonalizedPlan | null>(null);
   const [expandedFeedbackId, setExpandedFeedbackId] = useState<string | null>(null);
+
+  const invalidateAssessmentCaches = useCallback(() => {
+    queryClient.invalidateQueries({ queryKey: ["assessment"] });
+    queryClient.invalidateQueries({ queryKey: ["assessmentResult", trackId] });
+    queryClient.invalidateQueries({ queryKey: ["assessment", "track-status"] });
+    queryClient.invalidateQueries({ queryKey: ["tracks", "enrolled"] });
+    queryClient.invalidateQueries({ queryKey: ["plan", trackId] });
+  }, [queryClient, trackId]);
 
   // -------------------------------------------------------------------------
   // Loading questions (used both for the very first session and for retakes)
@@ -230,6 +259,9 @@ export default function AssessmentScreen() {
     ) => {
       setScreenState("loading_questions");
       setLoadError(null);
+      setResult(null);
+      setPlan(null);
+      setExpandedFeedbackId(null);
       try {
         const session = await fetcher(trackId, roleSelection);
         setSessionId(session.sessionId);
@@ -238,14 +270,32 @@ export default function AssessmentScreen() {
         setAnswers({});
         setValidationError(null);
         setLoadingNextQuestion(false);
+        setScoringStatus(null);
+        setScoringError(null);
         setScreenState("answering");
       } catch (error) {
         console.error("[AssessmentScreen] failed to load questions:", error);
         setLoadingNextQuestion(false);
-        setLoadError("We couldn't prepare your assessment. Please try again.");
+        try {
+          const existing = await assessmentService.getResult(trackId);
+          if (
+            existing.sessionId &&
+            (existing.scoringStatus === "pending" || existing.scoringStatus === "processing")
+          ) {
+            setSessionId(existing.sessionId);
+            setScoringStatus(existing.scoringStatus);
+            setScoringError(null);
+            setScreenState("submitted");
+            invalidateAssessmentCaches();
+            return;
+          }
+        } catch (statusError) {
+          console.error("[AssessmentScreen] failed to recover assessment status:", statusError);
+        }
+        setLoadError(backendErrorMessage(error, "We couldn't prepare your assessment. Please try again."));
       }
     },
-    [trackId, roleSelection]
+    [trackId, roleSelection, invalidateAssessmentCaches]
   );
 
   // -------------------------------------------------------------------------
@@ -262,32 +312,39 @@ export default function AssessmentScreen() {
     setScreenState("checking");
     setLoadError(null);
 
-    if (!roleSelection) {
-      // No explicit role chosen — show the cached result if one exists so the
-      // user can review it (and retake if they want the current role applied).
-      try {
-        const existing = await assessmentService.getResult(trackId);
-        if (existing.result) {
-          setResult(existing.result);
-          setPlan(existing.plan);
-          setExpandedFeedbackId(null);
-          setScreenState("result");
-          return;
-        }
-      } catch (error) {
-        console.error("[AssessmentScreen] failed to check for an existing result:", error);
+    try {
+      const existing = await assessmentService.getResult(trackId);
+      if (
+        existing.sessionId &&
+        (existing.scoringStatus === "pending" || existing.scoringStatus === "processing")
+      ) {
+        setSessionId(existing.sessionId);
+        setScoringStatus(existing.scoringStatus);
+        setScoringError(null);
+        setScreenState("submitted");
+        return;
       }
+      if (!roleSelection && !forceFreshAssessment && existing.result) {
+        setResult(existing.result);
+        setPlan(existing.plan);
+        setExpandedFeedbackId(null);
+        setScreenState("result");
+        return;
+      }
+    } catch (error) {
+      console.error("[AssessmentScreen] failed to check for an existing result:", error);
     }
 
     await beginSession(assessmentService.generateQuestions);
-  }, [trackId, roleSelection, beginSession]);
+  }, [trackId, roleSelection, forceFreshAssessment, beginSession]);
 
   useEffect(() => {
     bootstrap();
-    // Intentionally runs once per `trackId` — re-running on every render of
-    // `bootstrap` would re-trigger the whole flow mid-assessment.
+    // Route params are part of the assessment identity. A same-track navigation
+    // with `fresh=1` must reset old result UI instead of preserving state from
+    // the previous `/assessment/:trackId` instance.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [trackId]);
+  }, [assessmentRouteKey]);
 
   // -------------------------------------------------------------------------
   // Rule #4: back navigation is fully blocked while answering or evaluating —
@@ -381,39 +438,58 @@ export default function AssessmentScreen() {
     [questions, sessionId]
   );
 
+  const finishAssessment = useCallback(
+    (nextResult: AssessmentResult, nextPlan: PersonalizedPlan | null, notify = false) => {
+      setResult(nextResult);
+      setPlan(nextPlan);
+      setExpandedFeedbackId(null);
+      setScoringStatus("complete");
+      setScoringError(null);
+      setScreenState("result");
+      invalidateAssessmentCaches();
+      successHaptic();
+
+      if (notify) {
+        Toast.show({
+          type: "success",
+          text1: "Assessment score ready",
+          text2: "Your score, feedback, and plan are ready to review.",
+        });
+      }
+
+      enrollmentService
+        .getEnrollments()
+        .then(setEnrollments)
+        .catch((enrollmentError) =>
+          console.error("[AssessmentScreen] enrollment sync failed:", enrollmentError)
+        );
+    },
+    [setEnrollments, invalidateAssessmentCaches]
+  );
+
   const submitAssessment = useCallback(
     async (finalAnswers: Record<string, string>) => {
       if (!sessionId) return;
       setScreenState("evaluating");
+      setScoringError(null);
       try {
         const submission = await assessmentService.submitAssessment(sessionId, trackId, finalAnswers);
-        setResult(submission.result);
-        setPlan(submission.plan);
-        setExpandedFeedbackId(null);
-        setScreenState("result");
-        // Phase 7 polish: "assessment completed" is exactly the kind of key
-        // milestone the spec calls out for a success notification — local AI
-        // just finished scoring all 7 answers and built a personalized plan.
-        successHaptic();
+        if (submission.status === "complete" && submission.result) {
+          finishAssessment(submission.result, submission.plan);
+          return;
+        }
 
-        // ---------------------------------------------------------------
-        // Phase 4: auto-enroll — fire-and-forget. The candidate is already
-        // looking at their result; enrollment happens silently behind it.
-        // `enroll` is idempotent server-side (Agent Rule #4), so this is
-        // safe even if they'd somehow already enrolled. A failure here is
-        // logged only — "View My Plan" below still works regardless (the
-        // plan was just generated by /submit), and the candidate can always
-        // enroll manually from the tracks screen as a fallback.
-        // ---------------------------------------------------------------
-        enrollmentService
-          .enroll(
-            trackId,
-            roleSelection ? { targetRoleId: roleSelection.targetRoleId ?? undefined, targetRole: roleSelection.targetRole ?? undefined } : undefined
-          )
-          .then((enrollment) => addEnrollment(enrollment))
-          .catch((enrollError) =>
-            console.error("[AssessmentScreen] auto-enroll failed:", enrollError)
-          );
+        setScoringStatus(submission.status);
+        setScoringError(null);
+        setSessionId(submission.sessionId);
+        setScreenState("submitted");
+        invalidateAssessmentCaches();
+        successHaptic();
+        Toast.show({
+          type: "success",
+          text1: "Assessment submitted",
+          text2: "Scoring will finish in the background. We will notify you when it is ready.",
+        });
       } catch (error) {
         console.error("[AssessmentScreen] submit failed:", error);
         // Phase 7 Agent Rule #3: this is an *error notification*, not a
@@ -433,7 +509,7 @@ export default function AssessmentScreen() {
         setScreenState("answering");
       }
     },
-    [sessionId, trackId, addEnrollment, roleSelection]
+    [sessionId, trackId, finishAssessment, invalidateAssessmentCaches]
   );
 
   const handleNext = useCallback(async () => {
@@ -525,6 +601,79 @@ export default function AssessmentScreen() {
     return () => clearInterval(intervalId);
   }, [screenState]);
 
+  const refreshScoringStatus = useCallback(
+    async (showToast = false) => {
+      if (!sessionId) return;
+      setCheckingScore(true);
+      try {
+        const status = await assessmentService.getAssessmentScoringStatus(sessionId);
+        setScoringStatus(status.status);
+        setScoringError(status.error);
+        invalidateAssessmentCaches();
+
+        if (status.status === "complete" && status.result) {
+          finishAssessment(status.result, status.plan, true);
+          return;
+        }
+
+        if (status.status === "failed") {
+          errorHaptic();
+          if (showToast) {
+            Toast.show({
+              type: "error",
+              text1: "Scoring needs another try",
+              text2: status.error ?? "Please retake or submit the assessment again.",
+            });
+          }
+          return;
+        }
+
+        if (status.status === "cancelled") {
+          setScoringError("This assessment was cancelled because the track was unenrolled.");
+          if (showToast) {
+            Toast.show({
+              type: "info",
+              text1: "Assessment cancelled",
+              text2: "Start the track again to take a fresh assessment.",
+            });
+          }
+          return;
+        }
+
+        if (showToast) {
+          Toast.show({
+            type: "info",
+            text1: "Scoring in progress",
+            text2: "Your result is not ready yet. You can keep using the app.",
+          });
+        }
+      } catch (error) {
+        console.error("[AssessmentScreen] scoring status check failed:", error);
+        if (showToast) {
+          Toast.show({
+            type: "error",
+            text1: "Couldn't check status",
+            text2: "Please check your connection and try again.",
+          });
+        }
+      } finally {
+        setCheckingScore(false);
+      }
+    },
+    [sessionId, finishAssessment, invalidateAssessmentCaches]
+  );
+
+  useEffect(() => {
+    if (screenState !== "submitted" || !sessionId) return undefined;
+
+    refreshScoringStatus(false);
+    const intervalId = setInterval(() => {
+      refreshScoringStatus(false);
+    }, 7000);
+
+    return () => clearInterval(intervalId);
+  }, [screenState, sessionId, refreshScoringStatus]);
+
   // -------------------------------------------------------------------------
   // "result": retake restarts the whole flow from "loading_questions"
   // -------------------------------------------------------------------------
@@ -535,6 +684,11 @@ export default function AssessmentScreen() {
   const handleViewPlan = useCallback(() => {
     router.push(`/plan/${trackId}`);
   }, [router, trackId]);
+
+  const handleGoHome = useCallback(() => {
+    invalidateAssessmentCaches();
+    router.replace("/(app)");
+  }, [router, invalidateAssessmentCaches]);
 
   const toggleFeedback = useCallback((questionId: string) => {
     setExpandedFeedbackId((current) => (current === questionId ? null : questionId));
@@ -668,8 +822,79 @@ export default function AssessmentScreen() {
           </AnimatedView>
 
           <Text className="text-text-muted text-sm text-center mt-2">
-            Your section answers are scored together. This usually takes less than a minute.
+            Your answers are being handed off securely. Scoring will continue in the background.
           </Text>
+        </View>
+      </SafeAreaView>
+    );
+  }
+
+  if (screenState === "submitted") {
+    const failed = scoringStatus === "failed" || scoringStatus === "cancelled";
+    const cancelled = scoringStatus === "cancelled";
+    return (
+      <SafeAreaView className="flex-1 bg-background">
+        <View className="flex-1 px-6 justify-center">
+          <AnimatedView
+            from={{ opacity: 0, translateY: 10 }}
+            animate={{ opacity: 1, translateY: 0 }}
+            transition={{ type: "timing", duration: 260 }}
+            className="bg-background-card border border-border rounded-2xl px-5 py-6"
+          >
+            <View className="items-center">
+              <View
+                className={`w-14 h-14 rounded-full items-center justify-center mb-4 ${
+                  failed ? "bg-danger/15" : "bg-success/15"
+                }`}
+              >
+                <Ionicons
+                  name={failed ? "alert-circle-outline" : "checkmark-circle-outline"}
+                  size={30}
+                  color={failed ? colors.danger : colors.success}
+                />
+              </View>
+
+              <Text className="text-text-primary text-xl font-bold text-center">
+                {cancelled
+                  ? "Assessment cancelled"
+                  : failed
+                    ? "Scoring did not complete"
+                    : "Assessment submitted"}
+              </Text>
+              <Text className="text-text-muted text-sm leading-6 text-center mt-2">
+                {cancelled
+                  ? "This track was unenrolled, so the pending assessment was cancelled. Start the track again to take a fresh assessment."
+                  : failed
+                    ? scoringError ?? "We could not finish scoring this assessment. Please retake it when you are ready."
+                    : "Your answers are saved. AI scoring and plan generation are running in the background, so you can keep using V-Prep."}
+              </Text>
+
+              {!failed ? (
+                <View className="rounded-full bg-background-surface px-3 py-1.5 mt-4">
+                  <Text className="text-text-secondary text-xs font-semibold">
+                    Status: {scoringStatus === "processing" ? "Scoring in progress" : "Queued for scoring"}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+
+            <View className="mt-6 gap-3">
+              {!failed ? (
+                <Button
+                  label={checkingScore ? "Checking" : "Check Now"}
+                  onPress={() => refreshScoringStatus(true)}
+                  loading={checkingScore}
+                  disabled={checkingScore}
+                  fullWidth
+                />
+              ) : cancelled ? (
+                <Button label="Back to Tracks" onPress={() => router.replace("/(app)/tracks")} fullWidth />
+              ) : (
+                <Button label="Retake Assessment" onPress={handleRetake} fullWidth />
+              )}
+              <Button label="Continue to App" variant="secondary" onPress={handleGoHome} fullWidth />
+            </View>
+          </AnimatedView>
         </View>
       </SafeAreaView>
     );

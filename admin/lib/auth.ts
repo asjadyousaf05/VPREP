@@ -56,6 +56,14 @@ interface FirebaseRefreshResponse {
 interface BackendUserResponse {
   id: string;
   role: UserRole;
+  email?: string;
+  display_name?: string;
+  photo_url?: string | null;
+}
+
+interface BackendEmailAuthResponse {
+  token: string;
+  user: BackendUserResponse;
 }
 
 interface FirebaseSession {
@@ -211,12 +219,46 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
             email: data.user.email,
             image: data.user.photo_url ?? null,
             // Side-channel fields picked up in the `jwt` callback:
-            demoToken: data.token as string,
-            demoRole: data.user.role as UserRole,
-            demoUserId: data.user.id as string,
+            authToken: data.token as string,
+            authRole: data.user.role as UserRole,
+            authUserId: data.user.id as string,
           };
         } catch (error) {
           console.error("[auth] demo-login failed:", error);
+          return null;
+        }
+      },
+    }),
+
+    Credentials({
+      id: "password",
+      name: "Email and Password",
+      credentials: {
+        email: { label: "Email", type: "email" },
+        password: { label: "Password", type: "password" },
+      },
+      async authorize(credentials) {
+        const email = credentials?.email as string | undefined;
+        const password = credentials?.password as string | undefined;
+        if (!email || !password) return null;
+
+        try {
+          const { data } = await axios.post<BackendEmailAuthResponse>(
+            `${process.env.NEXT_PUBLIC_API_URL}/api/v1/auth/login`,
+            { email, password }
+          );
+
+          return {
+            id: data.user.id,
+            name: data.user.display_name ?? email,
+            email: data.user.email ?? email,
+            image: data.user.photo_url ?? null,
+            authToken: data.token,
+            authRole: data.user.role,
+            authUserId: data.user.id,
+          };
+        } catch (error) {
+          console.error("[auth] password login failed:", error);
           return null;
         }
       },
@@ -255,17 +297,17 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
 
     async jwt({ token, account, user }) {
       if (account?.type === "credentials") {
-        // Demo Credentials provider — `authorize` attached the extra fields to
-        // the user object; copy them straight into the JWT.
+        // Credentials providers attach backend JWT metadata to the user object;
+        // copy it into the Auth.js JWT so admin API requests can reuse it.
         const demoUser = user as (typeof user & {
-          demoToken?: string;
-          demoRole?: UserRole;
-          demoUserId?: string;
+          authToken?: string;
+          authRole?: UserRole;
+          authUserId?: string;
         }) | undefined;
-        if (demoUser?.demoToken) {
-          token.accessToken = demoUser.demoToken;
-          token.role = demoUser.demoRole;
-          token.backendUserId = demoUser.demoUserId;
+        if (demoUser?.authToken) {
+          token.accessToken = demoUser.authToken;
+          token.role = demoUser.authRole;
+          token.backendUserId = demoUser.authUserId;
         }
         return token;
       }

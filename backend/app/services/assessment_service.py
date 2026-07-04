@@ -15,6 +15,7 @@ from app.core.config import get_settings
 from app.core.database import get_db
 from app.services.profile_service import normalize_level
 from app.services.ai_provider import generate_json
+from app.services import enrollment_service, notification_service
 from app.services.scoring_engine import RUBRIC_VERSION, score_assessment_batch
 
 logger = logging.getLogger("vprep.assessment_service")
@@ -1088,6 +1089,13 @@ async def generate_questions(
     if track is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unknown track_id.")
 
+    active_scoring = await get_active_assessment_scoring_state(user_id, track_id, db)
+    if active_scoring is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Your assessment for this track is already submitted and scoring is in progress.",
+        )
+
     profile = await _candidate_profile_context(
         user_id, db, track_id, role_id=target_role_id, role_label=target_role
     )
@@ -1293,6 +1301,144 @@ async def score_answers(session_id: str, answers: dict[str, str]) -> dict:
     }
 
 
+async def process_submitted_assessment(
+    session_id: str,
+    user_id: str,
+    track_id: str,
+    answers: dict[str, str],
+) -> None:
+    """Score a submitted assessment and persist its result/plan in the background."""
+    db = get_db()
+
+    async def _session_cancelled_or_stale() -> tuple[bool, dict | None]:
+        session_doc = await db["assessment_sessions"].find_one({"session_id": session_id, "user_id": user_id})
+        if session_doc is None:
+            return True, None
+        if session_doc.get("cancelled_at") is not None or session_doc.get("scoring_status") == "cancelled":
+            return True, session_doc
+
+        session_time = (
+            session_doc.get("submitted_at")
+            or session_doc.get("scoring_started_at")
+            or session_doc.get("created_at")
+        )
+        unenrollment = await db["track_unenrollments"].find_one(
+            {"user_id": user_id, "track_id": track_id},
+            {"unenrolled_at": 1},
+        )
+        if (
+            session_time is not None
+            and unenrollment is not None
+            and unenrollment.get("unenrolled_at") is not None
+            and unenrollment["unenrolled_at"] >= session_time
+        ):
+            return True, session_doc
+        return False, session_doc
+
+    now = datetime.now(timezone.utc)
+    start_result = await db["assessment_sessions"].update_one(
+        {
+            "session_id": session_id,
+            "user_id": user_id,
+            "scoring_status": "pending",
+            "cancelled_at": {"$exists": False},
+        },
+        {
+            "$set": {
+                "scoring_status": "processing",
+                "scoring_started_at": now,
+                "scoring_error": None,
+            }
+        },
+    )
+    if start_result.modified_count == 0:
+        logger.info("Assessment scoring skipped for session=%s user=%s; session is no longer pending.", session_id, user_id)
+        return
+
+    try:
+        scoring = await score_answers(session_id, answers)
+        completed_at = datetime.now(timezone.utc)
+
+        is_cancelled, session = await _session_cancelled_or_stale()
+        if is_cancelled:
+            logger.info("Assessment scoring discarded for session=%s user=%s; track was unenrolled.", session_id, user_id)
+            return
+
+        assessment_doc = {
+            "user_id": user_id,
+            "track_id": track_id,
+            "skill_level": scoring["skill_level"],
+            "score": scoring["score"],
+            "breakdown": scoring["breakdown"],
+            "answers": scoring.get("answers", answers),
+            "per_question_feedback": scoring["per_question_feedback"],
+            "scoring_version": scoring.get("scoring_version"),
+            "created_at": completed_at,
+        }
+        insert_result = await db["assessments"].insert_one(dict(assessment_doc))
+        assessment_id = str(insert_result.inserted_id)
+
+        plan = await generate_plan(user_id, track_id, scoring["skill_level"])
+        plan_id = plan.get("id")
+
+        is_cancelled, session = await _session_cancelled_or_stale()
+        if is_cancelled:
+            await db["assessments"].delete_one({"_id": insert_result.inserted_id})
+            await db["plans"].delete_many({"user_id": user_id, "track_id": track_id})
+            logger.info("Assessment result cleanup complete for session=%s user=%s after unenroll.", session_id, user_id)
+            return
+
+        profile = (session or {}).get("candidate_profile_snapshot") or {}
+        target_role = profile.get("target_role") if isinstance(profile, dict) else None
+        await enrollment_service.enroll(
+            user_id,
+            track_id,
+            db,
+            target_role=target_role if isinstance(target_role, str) else None,
+        )
+
+        await db["assessment_sessions"].update_one(
+            {"session_id": session_id, "user_id": user_id},
+            {
+                "$set": {
+                    "completed": True,
+                    "scoring_status": "complete",
+                    "assessment_id": assessment_id,
+                    "plan_id": plan_id,
+                    "completed_at": completed_at,
+                    "scoring_error": None,
+                }
+            },
+        )
+
+        await notification_service.send_assessment_result_notification(
+            user_id,
+            scoring["score"],
+            track_id,
+            assessment_id,
+            plan_id,
+            db,
+        )
+    except Exception as exc:
+        logger.exception("Assessment scoring failed for session=%s user=%s", session_id, user_id)
+        await db["assessment_sessions"].update_one(
+            {
+                "session_id": session_id,
+                "user_id": user_id,
+                "cancelled_at": {"$exists": False},
+                "scoring_status": {"$ne": "cancelled"},
+            },
+            {
+                "$set": {
+                    "completed": False,
+                    "scoring_status": "failed",
+                    "scoring_error": str(exc)[:500],
+                    "scoring_failed_at": datetime.now(timezone.utc),
+                }
+            },
+        )
+
+
 async def generate_plan(user_id: str, track_id: str, skill_level: str) -> dict:
     """Generate and persist a personalized day-by-day plan, returning it with id."""
     db = get_db()
@@ -1344,3 +1490,57 @@ async def get_existing_result(user_id: str, track_id: str) -> tuple[dict | None,
         plan["id"] = str(plan.pop("_id"))
 
     return assessment, plan
+
+
+async def ensure_enrollment_for_completed_assessment(user_id: str, track_id: str, db) -> None:
+    """Backfill enrollment for assessments completed before backend auto-enroll existed."""
+    try:
+        await enrollment_service.enroll(user_id, track_id, db)
+    except Exception:
+        logger.exception("Could not ensure enrollment for completed assessment user=%s track=%s", user_id, track_id)
+
+
+async def get_active_assessment_scoring_state(user_id: str, track_id: str, db=None) -> dict | None:
+    """Return pending/processing assessment scoring for a track, if any."""
+    database = db if db is not None else get_db()
+    session = await database["assessment_sessions"].find_one(
+        {
+            "user_id": user_id,
+            "track_id": track_id,
+            "scoring_status": {"$in": ["pending", "processing"]},
+            "completed": {"$ne": True},
+        },
+        sort=[("submitted_at", -1), ("created_at", -1)],
+    )
+    if session is None:
+        return None
+    return {
+        "session_id": session["session_id"],
+        "status": session.get("scoring_status", "pending"),
+        "submitted_at": session.get("submitted_at"),
+        "updated_at": session.get("scoring_started_at") or session.get("submitted_at") or session.get("created_at"),
+        "error": session.get("scoring_error"),
+    }
+
+
+async def get_latest_assessment_scoring_state(user_id: str, track_id: str) -> dict | None:
+    """Return the latest queued/processing/failed assessment session for a track."""
+    db = get_db()
+    session = await db["assessment_sessions"].find_one(
+        {
+            "user_id": user_id,
+            "track_id": track_id,
+            "scoring_status": {"$in": ["pending", "processing", "failed"]},
+            "completed": {"$ne": True},
+        },
+        sort=[("submitted_at", -1), ("created_at", -1)],
+    )
+    if session is None:
+        return None
+    return {
+        "session_id": session["session_id"],
+        "status": session.get("scoring_status", "pending"),
+        "submitted_at": session.get("submitted_at"),
+        "updated_at": session.get("scoring_started_at") or session.get("submitted_at") or session.get("created_at"),
+        "error": session.get("scoring_error"),
+    }

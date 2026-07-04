@@ -91,13 +91,31 @@ interface BackendQuestionResponse {
 }
 
 interface BackendSubmitResponse {
-  result: BackendAssessmentResult;
-  plan: BackendPlan;
+  status?: AssessmentScoringStatus;
+  sessionId?: string;
+  result: BackendAssessmentResult | null;
+  plan: BackendPlan | null;
+  message?: string;
+  estimatedSeconds?: number;
+  error?: string | null;
 }
 
 interface BackendGetResultResponse {
   result: BackendAssessmentResult | null;
   plan: BackendPlan | null;
+  scoringStatus?: AssessmentScoringStatus | null;
+  sessionId?: string | null;
+  scoringError?: string | null;
+}
+
+interface BackendAssessmentScoringStatusResponse {
+  status: AssessmentScoringStatus;
+  sessionId: string;
+  trackId: TrackId;
+  result: BackendAssessmentResult | null;
+  plan: BackendPlan | null;
+  error?: string | null;
+  estimatedSeconds?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -260,12 +278,24 @@ export async function getSessionQuestion(
 }
 
 export interface SubmitAssessmentResult {
-  result: AssessmentResult;
-  plan: PersonalizedPlan;
+  status: AssessmentScoringStatus;
+  sessionId: string;
+  result: AssessmentResult | null;
+  plan: PersonalizedPlan | null;
+  message?: string;
+  estimatedSeconds: number;
 }
 
-// POST /api/v1/assessment/submit — scores all 7 answers in one local AI call,
-// determines skill level, and generates + persists the personalized plan.
+export type AssessmentScoringStatus =
+  | "not_submitted"
+  | "pending"
+  | "processing"
+  | "complete"
+  | "failed"
+  | "cancelled";
+
+// POST /api/v1/assessment/submit — saves all 7 answers and queues local AI
+// scoring + personalized plan generation in the background.
 export async function submitAssessment(
   sessionId: string,
   trackId: TrackId,
@@ -280,12 +310,22 @@ export async function submitAssessment(
     },
     { timeout: AI_SUBMIT_TIMEOUT_MS }
   );
-  return { result: toResult(data.result), plan: toPlan(data.plan) };
+  return {
+    status: data.status ?? (data.result ? "complete" : "pending"),
+    sessionId: data.sessionId ?? sessionId,
+    result: data.result ? toResult(data.result) : null,
+    plan: data.plan ? toPlan(data.plan) : null,
+    message: data.message,
+    estimatedSeconds: data.estimatedSeconds ?? 90,
+  };
 }
 
 export interface GetResultResult {
   result: AssessmentResult | null;
   plan: PersonalizedPlan | null;
+  scoringStatus: AssessmentScoringStatus | null;
+  sessionId: string | null;
+  scoringError: string | null;
 }
 
 // GET /api/v1/assessment/result/{trackId} — most recent saved result + plan,
@@ -297,6 +337,36 @@ export async function getResult(trackId: TrackId): Promise<GetResultResult> {
   return {
     result: data.result ? toResult(data.result) : null,
     plan: data.plan ? toPlan(data.plan) : null,
+    scoringStatus: data.scoringStatus ?? null,
+    sessionId: data.sessionId ?? null,
+    scoringError: data.scoringError ?? null,
+  };
+}
+
+export interface AssessmentScoringStatusResult {
+  status: AssessmentScoringStatus;
+  sessionId: string;
+  trackId: TrackId;
+  result: AssessmentResult | null;
+  plan: PersonalizedPlan | null;
+  error: string | null;
+  estimatedSeconds: number;
+}
+
+export async function getAssessmentScoringStatus(
+  sessionId: string
+): Promise<AssessmentScoringStatusResult> {
+  const { data } = await api.get<BackendAssessmentScoringStatusResponse>(
+    `/api/v1/assessment/session/${sessionId}/scoring-status`
+  );
+  return {
+    status: data.status,
+    sessionId: data.sessionId,
+    trackId: data.trackId,
+    result: data.result ? toResult(data.result) : null,
+    plan: data.plan ? toPlan(data.plan) : null,
+    error: data.error ?? null,
+    estimatedSeconds: data.estimatedSeconds ?? 90,
   };
 }
 

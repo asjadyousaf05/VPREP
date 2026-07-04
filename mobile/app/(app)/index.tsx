@@ -10,7 +10,7 @@ import {
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { useRouter } from "expo-router";
+import { useFocusEffect, useRouter } from "expo-router";
 import Ionicons from "@expo/vector-icons/Ionicons";
 import { LinearGradient } from "expo-linear-gradient";
 
@@ -165,6 +165,22 @@ export default function HomeScreen() {
     catch { /* network toast handled globally in api.ts */ }
     finally { setRefreshing(false); }
   }, [setEnrollments]);
+
+  useFocusEffect(
+    useCallback(() => {
+      let active = true;
+      getEnrollments()
+        .then((nextEnrollments) => {
+          if (active) setEnrollments(nextEnrollments);
+        })
+        .catch(() => {
+          // Pull-to-refresh still gives the user a manual retry path.
+        });
+      return () => {
+        active = false;
+      };
+    }, [setEnrollments])
+  );
 
   const startMode = (mode: InterviewMode) => {
     tapHaptic();
