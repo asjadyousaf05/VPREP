@@ -1,6 +1,1 @@
-{
-  "/(auth)/login/page": "app/(auth)/login/page.js",
-  "/api/auth/[...nextauth]/route": "app/api/auth/[...nextauth]/route.js",
-  "/(dashboard)/page": "app/(dashboard)/page.js",
-  "/(dashboard)/candidates/page": "app/(dashboard)/candidates/page.js"
-}
+{}
